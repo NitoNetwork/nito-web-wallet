@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.10
+
+- Serve JavaScript, CSS and WebAssembly with gzip to browsers that support it.
+
 ## 1.4.7 — 2026-11-28
 
 - Use the connected Electrum server’s fee estimate for automatic transaction previews and signing. Identify the fallback rate when an estimate is unavailable.

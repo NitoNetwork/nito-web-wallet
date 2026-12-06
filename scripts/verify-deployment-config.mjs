@@ -26,6 +26,9 @@ const requireFragments = (label, contents, fragments) => {
 
 requireFragments('Nginx vhost', nginx, [
   'server_name wallet.example.com;',
+  'gzip on;',
+  'gzip_vary on;',
+  'gzip_types text/css text/javascript application/javascript application/wasm;',
   'proxy_pass http://127.0.0.1:8787;',
   'Content-Security-Policy',
   'map $upstream_http_content_security_policy $nito_wallet_csp',
