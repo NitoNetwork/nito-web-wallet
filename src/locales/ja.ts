@@ -205,7 +205,7 @@ export const ja = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "スキャン後に範囲が表示されます。",
   "settings.singleKeyNoGap": "HDギャップのない単一鍵ウォレットです。",
-  "settings.addressSearch": "高度なアドレス検索",
+  "settings.addressSearch": "透明アドレスの高度な検索",
   "settings.addressSearchHint": "必要な場合のみ使用",
   "settings.addressSearchBody": "離れたアドレスが使用されたことが分かっている場合は、指定範囲を手動で確認できます。1回につき最大250アドレスです。",
   "settings.account": "アカウント",

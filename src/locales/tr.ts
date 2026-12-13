@@ -205,7 +205,7 @@ export const tr = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "Kapsam taramadan sonra görünecektir.",
   "settings.singleKeyNoGap": "HD gap olmayan tek anahtarlı cüzdan.",
-  "settings.addressSearch": "Gelişmiş adres arama",
+  "settings.addressSearch": "Şeffaf adresler için gelişmiş arama",
   "settings.addressSearchHint": "Yalnızca gerektiğinde kullanın",
   "settings.addressSearchBody": "Uzak adreslerin kullanıldığını biliyorsanız belirli bir aralığı elle tarayın. Arama başına en fazla 250 adres.",
   "settings.account": "Hesap",

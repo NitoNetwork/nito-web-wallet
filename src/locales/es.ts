@@ -205,7 +205,7 @@ export const es = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "La cobertura aparecerá después del escaneo.",
   "settings.singleKeyNoGap": "Wallet de clave única sin gap HD.",
-  "settings.addressSearch": "Búsqueda avanzada de direcciones",
+  "settings.addressSearch": "Búsqueda avanzada de direcciones transparentes",
   "settings.addressSearchHint": "Utilizar solo cuando sea necesario",
   "settings.addressSearchBody": "Inspeccione manualmente un rango concreto si sabe que se usaron direcciones lejanas. Máximo 250 direcciones por búsqueda.",
   "settings.account": "Cuenta",

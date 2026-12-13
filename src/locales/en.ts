@@ -203,7 +203,7 @@ export const en = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "Coverage will appear after the scan.",
   "settings.singleKeyNoGap": "Single-key wallet without an HD gap.",
-  "settings.addressSearch": "Advanced address search",
+  "settings.addressSearch": "Advanced search for transparent addresses",
   "settings.addressSearchHint": "Use only when necessary",
   "settings.addressSearchBody": "Manually inspect a specific range if you know that distant addresses were used. Maximum 250 addresses per search.",
   "settings.account": "Account",

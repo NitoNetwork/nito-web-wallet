@@ -205,7 +205,7 @@ export const fr = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "La couverture apparaîtra après le scan.",
   "settings.singleKeyNoGap": "Wallet mono-clé sans gap HD.",
-  "settings.addressSearch": "Recherche d’adresses avancée",
+  "settings.addressSearch": "Recherche avancée d’adresses transparentes",
   "settings.addressSearchHint": "À utiliser uniquement si nécessaire",
   "settings.addressSearchBody": "Recherchez manuellement une plage précise si vous savez que des adresses très éloignées ont été utilisées. Maximum 250 adresses par recherche.",
   "settings.account": "Compte",

@@ -205,7 +205,7 @@ export const ru = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "Покрытие появится после сканирования.",
   "settings.singleKeyNoGap": "Кошелёк с одним ключом без HD gap.",
-  "settings.addressSearch": "Расширенный поиск адресов",
+  "settings.addressSearch": "Расширенный поиск прозрачных адресов",
   "settings.addressSearchHint": "Используйте только при необходимости",
   "settings.addressSearchBody": "Проверьте конкретный диапазон вручную, если знаете, что использовались дальние адреса. Не более 250 адресов за поиск.",
   "settings.account": "Аккаунт",

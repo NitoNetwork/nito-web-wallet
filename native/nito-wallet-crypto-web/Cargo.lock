@@ -812,7 +812,7 @@ checksum = "3d97bbf43eb4f088f8ca469930cde17fa036207c9a5e02ccc5107c4e8b17c964"
 
 [[package]]
 name = "nito-wallet-crypto-web"
-version = "1.19.0"
+version = "1.19.1"
 dependencies = [
  "base64 0.22.1",
  "bip39",

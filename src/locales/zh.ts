@@ -205,7 +205,7 @@ export const zh = {
   "settings.scannedRange": "0 → {index}",
   "settings.coveragePending": "扫描后将显示覆盖范围。",
   "settings.singleKeyNoGap": "无 HD 间隙的单密钥钱包。",
-  "settings.addressSearch": "高级地址搜索",
+  "settings.addressSearch": "透明地址高级搜索",
   "settings.addressSearchHint": "仅在必要时使用",
   "settings.addressSearchBody": "如果您知道使用过较远的地址，可手动检查指定范围。每次最多 250 个地址。",
   "settings.account": "账户",

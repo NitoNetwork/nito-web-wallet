@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.1 — 2026-12-13
+
+- Clarify in all nine languages that the advanced address search in Settings covers transparent addresses. Orchard notes are detected automatically.
+
 ## 1.19.0 — 2026-12-13
 
 - Add a network switch for Mainnet and Testnet. New sessions start on Mainnet. The network choice and Orchard thread limit last for the current session.
