@@ -1,23 +1,16 @@
 import * as btc from '@scure/btc-signer';
 
-import type { HdSigner, SingleKeySigner } from '../crypto/workerProtocol';
-import { scriptPubKeyForNitoAddress } from '../network/electrum';
+import { privateParentProof } from './legacyPrevout';
+import type { HdSigner, SingleKeySigner, ShieldRequest, ShieldEnvelope } from '../crypto/workerProtocol';
+import { decodeOrchardAddress, isOrchardRecipient } from '../crypto/orchardAddress';
+import { assembleShieldTransaction, shieldTransactionSize } from './shieldTransaction';
+import { MAX_STANDARD_TX_WEIGHT, scriptPubKeyForNitoAddress } from '../network/electrum';
+import { NITO_NETWORKS, orchardWalletActive, type NitoNetwork } from '../network/nitoNetworks';
 import { isTransparentUtxoSpendable } from './coinbaseMaturity';
 import type {
   ScannedAddress,
   TransparentWalletSnapshot,
 } from './transparentScan';
-
-export const NITO_SIGNER_NETWORK = {
-  bech32: 'nito',
-  pubKeyHash: 0x00,
-  scriptHash: 0x05,
-  wif: 0x80,
-  bip32: {
-    public: 0x0488b21e,
-    private: 0x0488ade4,
-  },
-};
 
 export const DEFAULT_FEE_PER_VBYTE = BigInt(2);
 export const RBF_NETWORK_FEE_MARGIN_PERCENT = BigInt(20);
@@ -106,6 +99,7 @@ export type TransparentSendEstimate = Omit<
 };
 
 export type PreparedTransparentTx = {
+  shield?: ShieldEnvelope & { transparentHex: string };
   txid: string;
   hex: string;
   feeSats: number;
@@ -167,9 +161,13 @@ export type TransparentPsbtSigner = (
   sessionId: string,
   psbtBase64: string,
   signers: HdSigner[] | SingleKeySigner[],
-) => Promise<{ psbtBase64: string }>;
+  shield?: ShieldRequest,
+) => Promise<{ psbtBase64: string; shield?: ShieldEnvelope }>;
 
-export const parseNitoAmountToSats = (amount: string) => {
+export const parseNitoAmountToSats = (
+  amount: string,
+  { minimumSats = DUST_LIMIT_SATS }: { minimumSats?: bigint } = {},
+) => {
   const normalized = amount
     .trim()
     .replace(/[\s\u00a0\u202f']/gu, '')
@@ -185,7 +183,7 @@ export const parseNitoAmountToSats = (amount: string) => {
     throw new TransparentSendError('invalid-amount-format');
   }
   if (sats <= 0) throw new TransparentSendError('amount-not-positive');
-  if (sats < DUST_LIMIT_SATS)
+  if (sats < minimumSats)
     throw new TransparentSendError('amount-below-dust');
   return sats;
 };
@@ -236,10 +234,10 @@ type PreparedSpendableInput = {
   address: string;
 };
 
-const validateOwnerMaterial = (owner: ScannedAddress) => {
+const validateOwnerMaterial = (owner: ScannedAddress, network?: NitoNetwork) => {
   let expectedScript: Uint8Array;
   try {
-    expectedScript = scriptPubKeyForNitoAddress(owner.address);
+    expectedScript = scriptPubKeyForNitoAddress(owner.address, network);
   } catch (caught) {
     throw new TransparentSendError('signing-material-unavailable', caught);
   }
@@ -265,7 +263,7 @@ const prepareSpendableInputs = (snapshot: TransparentWalletSnapshot) => {
         new Error(`No owner for ${utxo.txid}:${utxo.vout}.`),
       );
     }
-    validateOwnerMaterial(owner);
+    validateOwnerMaterial(owner, snapshot.network);
     const script = hexToBytes(owner.scriptHex);
     const input: Record<string, unknown> = {
       address: owner.address,
@@ -280,17 +278,28 @@ const prepareSpendableInputs = (snapshot: TransparentWalletSnapshot) => {
         ? { tapInternalKey: hexToBytes(owner.tapInternalKeyHex) }
         : {}),
     };
+    const signer = signerFor(owner, utxo.txid, utxo.vout);
     if (owner.scriptType === 'p2pkh') {
       if (!utxo.rawTx) {
         throw new TransparentSendError('legacy-signing-data-unavailable');
       }
-      input.nonWitnessUtxo = utxo.rawTx;
+      try {
+        const proof = privateParentProof(utxo.rawTx, utxo.txid, utxo.vout, BigInt(utxo.valueSats), owner.scriptHex);
+        if (proof) {
+          signer.privateParent = proof;
+          input.witnessUtxo = { script, amount: BigInt(utxo.valueSats) };
+        } else {
+          input.nonWitnessUtxo = utxo.rawTx;
+        }
+      } catch (cause) {
+        throw new TransparentSendError('legacy-signing-data-unavailable', cause);
+      }
     } else {
       input.witnessUtxo = { script, amount: BigInt(utxo.valueSats) };
     }
     spendable.push({
       input,
-      signer: signerFor(owner, utxo.txid, utxo.vout),
+      signer,
       valueSats: utxo.valueSats,
       address: utxo.address,
     });
@@ -322,7 +331,7 @@ const resolveChangeAddress = (
         throw new TransparentSendError('change-address-not-owned');
       }
     }
-    validateOwnerMaterial(owner);
+    validateOwnerMaterial(owner, snapshot.network);
     return normalized;
   }
   if (snapshot.sourceKind !== 'single-private-key') {
@@ -332,11 +341,18 @@ const resolveChangeAddress = (
     snapshot.addresses.find((address) => address.scriptType === 'p2wpkh') ??
     snapshot.addresses[0];
   if (!fallback) throw new TransparentSendError('change-address-unavailable');
-  validateOwnerMaterial(fallback);
+  validateOwnerMaterial(fallback, snapshot.network);
   return fallback.address;
 };
 
-const normalizeSendOutputs = (outputs: readonly TransparentSendOutput[]) => {
+function validateRecipient(address: string, network: NitoNetwork = 'mainnet', orchardHeight?: number) {
+  if (isOrchardRecipient(address, network)) {
+    if (!orchardWalletActive(network, orchardHeight)) throw new TransparentSendError('recipient-address-invalid');
+    decodeOrchardAddress(address, network);
+  } else scriptPubKeyForNitoAddress(address, network);
+}
+
+const normalizeSendOutputs = (outputs: readonly TransparentSendOutput[], network?: NitoNetwork, orchardHeight?: number) => {
   if (outputs.length === 0)
     throw new TransparentSendError('recipient-required');
   if (outputs.length > MAX_SEND_RECIPIENTS) {
@@ -346,7 +362,7 @@ const normalizeSendOutputs = (outputs: readonly TransparentSendOutput[]) => {
     const address = output.address.trim();
     if (!address) throw new TransparentSendError('recipient-address-required');
     try {
-      scriptPubKeyForNitoAddress(address);
+      validateRecipient(address, network, orchardHeight);
     } catch (caught) {
       throw new TransparentSendError('recipient-address-invalid', caught);
     }
@@ -357,19 +373,63 @@ const normalizeSendOutputs = (outputs: readonly TransparentSendOutput[]) => {
   });
 };
 
+function selectShieldSpend(
+  spendable: PreparedSpendableInput[],
+  outputs: { address: string; amount: bigint }[],
+  privateCount: number,
+  feeRate: bigint,
+  changeAddress: string,
+  network: NitoNetwork,
+) {
+  validateFeeRate(feeRate);
+  const target = outputs.reduce((sum, output) => sum + output.amount, BigInt(0));
+  const publicOutputs = outputs.filter(output => !isOrchardRecipient(output.address, network));
+  const actions = Math.max(2, privateCount);
+  let vbytes = 12 + publicOutputs.reduce((size, output) => size + 9 + scriptPubKeyForNitoAddress(output.address, network).length, 0);
+  const changeSize = 9 + scriptPubKeyForNitoAddress(changeAddress, network).length;
+  const inputs: PreparedSpendableInput['input'][] = [];
+  let inputValue = BigInt(0);
+  const ordered = [...spendable].sort((a, b) =>
+    b.valueSats - a.valueSats || a.signer.txid.localeCompare(b.signer.txid) || a.signer.vout - b.signer.vout,
+  );
+  for (const source of ordered) {
+    inputs.push(source.input);
+    inputValue += BigInt(source.valueSats);
+    const uncompressed = source.signer.scriptType === 'p2pkh' &&
+      'publicKeyCompressed' in source.signer && !source.signer.publicKeyCompressed;
+    vbytes += RBF_INPUT_VBYTES[source.signer.scriptType] + (uncompressed ? 33 : 1);
+    if (inputs.length === 253) vbytes += 2;
+    const surplus = inputValue - target;
+    if (surplus < BigInt(shieldTransactionSize(actions, vbytes)) * feeRate) continue;
+    const changeAmount = surplus - BigInt(shieldTransactionSize(actions, vbytes + changeSize)) * feeRate;
+    const change = changeAmount >= DUST_LIMIT_SATS;
+    const selectedOutputs = change ? [...publicOutputs, { address: changeAddress, amount: changeAmount }] : publicOutputs;
+    const tx = new btc.Transaction();
+    for (const input of inputs) tx.addInput(cloneInput(input) as Parameters<typeof tx.addInput>[0]);
+    for (const output of selectedOutputs) tx.addOutputAddress(output.address, output.amount, NITO_NETWORKS[network].address);
+    return { tx, fee: change ? surplus - changeAmount : surplus, inputs, outputs: selectedOutputs, change, outputCount: outputs.length + Number(change) };
+  }
+}
+
 const selectSpend = ({
   spendable,
   outputs,
   feePerVbyte,
   changeAddress,
   optimizeSelection = true,
+  network = 'mainnet',
 }: {
   spendable: PreparedSpendableInput[];
   outputs: { address: string; amount: bigint }[];
   feePerVbyte: bigint;
   changeAddress: string;
   optimizeSelection?: boolean;
+  network?: NitoNetwork;
 }) => {
+  const privateOutputs = outputs.filter(output => isOrchardRecipient(output.address, network));
+  if (privateOutputs.length) {
+    return selectShieldSpend(spendable, outputs, privateOutputs.length, feePerVbyte, changeAddress, network);
+  }
   validateFeeRate(feePerVbyte);
   // Stable ordering makes preview/signing independent of Electrum response order.
   const ordered = optimizeSelection
@@ -389,7 +449,8 @@ const selectSpend = ({
     feePerByte: feePerVbyte,
     bip69: true,
     createTx: false,
-    network: NITO_SIGNER_NETWORK,
+    allowLegacyWitnessUtxo: ordered.some(({ signer }) => signer.privateParent !== undefined),
+    network: NITO_NETWORKS[network].address,
   };
   const select = (
     candidates: typeof inputs,
@@ -469,13 +530,14 @@ const selectSpend = ({
   for (const input of best.inputs) tx.addInput(input);
   for (const output of best.outputs) {
     if ('address' in output)
-      tx.addOutputAddress(output.address, output.amount, NITO_SIGNER_NETWORK);
+      tx.addOutputAddress(output.address, output.amount, options.network);
     else tx.addOutput(output);
   }
-  return { ...best, tx };
+  return { ...best, tx, fee: tx.fee || best.fee, outputCount: best.outputs.length };
 };
 
 type CalculateMaxTransparentSendAmountArgs = {
+  orchardHeight?: number;
   snapshot: TransparentWalletSnapshot;
   feePerVbyte?: bigint;
   changeAddress?: string;
@@ -507,14 +569,14 @@ export const calculateMaxTransparentSendAmount = async (
     throw new TransparentSendError('max-recipient-unavailable');
   }
   try {
-    scriptPubKeyForNitoAddress(candidateOutputs[targetIndex]!.address);
+    validateRecipient(candidateOutputs[targetIndex]!.address, snapshot.network, args.orchardHeight);
   } catch (caught) {
     throw new TransparentSendError('recipient-address-invalid', caught);
   }
   const fixedOutputs = candidateOutputs.filter(
     (_, index) => index !== targetIndex,
   );
-  if (fixedOutputs.length > 0) normalizeSendOutputs(fixedOutputs);
+  if (fixedOutputs.length > 0) normalizeSendOutputs(fixedOutputs, snapshot.network, args.orchardHeight);
   const fixedTotalSats = fixedOutputs.reduce(
     (total, output) => total + output.amountSats,
     BigInt(0),
@@ -533,14 +595,15 @@ export const calculateMaxTransparentSendAmount = async (
       })),
       feePerVbyte,
       changeAddress: resolvedChangeAddress,
+      network: snapshot.network,
       optimizeSelection: false,
     });
     if (selected?.tx) {
       best = {
         amountSats,
-        feeSats: Number(selected.tx.fee || selected.fee),
+        feeSats: Number(selected.fee),
         inputCount: selected.inputs.length,
-        outputCount: selected.outputs.length,
+        outputCount: selected.outputCount,
         changeUsed: selected.change,
       };
       low = amountSats + BigInt(1);
@@ -554,17 +617,19 @@ export const calculateMaxTransparentSendAmount = async (
 };
 
 export const estimateTransparentMultiSend = async ({
+  orchardHeight,
   snapshot,
   outputs,
   feePerVbyte = DEFAULT_FEE_PER_VBYTE,
   changeAddress,
 }: {
+  orchardHeight?: number;
   snapshot: TransparentWalletSnapshot;
   outputs: TransparentSendOutput[];
   feePerVbyte?: bigint;
   changeAddress?: string;
 }): Promise<TransparentSendEstimate> => {
-  const normalizedOutputs = normalizeSendOutputs(outputs);
+  const normalizedOutputs = normalizeSendOutputs(outputs, snapshot.network, orchardHeight);
   const { spendable } = prepareSpendableInputs(snapshot);
   const selected = selectSpend({
     spendable,
@@ -574,6 +639,7 @@ export const estimateTransparentMultiSend = async ({
     })),
     feePerVbyte,
     changeAddress: resolveChangeAddress(snapshot, changeAddress),
+    network: snapshot.network,
   });
   const amountSats = normalizedOutputs.reduce(
     (total, output) => total + output.amountSats,
@@ -581,14 +647,14 @@ export const estimateTransparentMultiSend = async ({
   );
 
   if (selected?.tx) {
-    const feeSats = Number(selected.tx.fee || selected.fee);
+    const feeSats = Number(selected.fee);
     return {
       amountSats,
       feeSats,
       totalSats: amountSats + BigInt(feeSats),
       fitsAvailable: true,
       inputCount: selected.inputs.length,
-      outputCount: selected.outputs.length,
+      outputCount: selected.outputCount,
       changeUsed: selected.change,
     };
   }
@@ -596,6 +662,7 @@ export const estimateTransparentMultiSend = async ({
   const targetIndex = normalizedOutputs.length - 1;
   const max = await calculateMaxTransparentSendAmount({
     snapshot,
+    orchardHeight,
     outputs: normalizedOutputs,
     targetIndex,
     feePerVbyte,
@@ -647,13 +714,13 @@ const selectedSpendables = (
   return complete;
 };
 
-const outputScriptHex = (output: Record<string, unknown>) => {
+const outputScriptHex = (output: Record<string, unknown>, network?: NitoNetwork) => {
   if (output.script instanceof Uint8Array) return bytesToHex(output.script);
   if (typeof output.address !== 'string') {
     throw new TransparentSendError('signed-transaction-mismatch');
   }
   try {
-    return bytesToHex(scriptPubKeyForNitoAddress(output.address));
+    return bytesToHex(scriptPubKeyForNitoAddress(output.address, network));
   } catch (caught) {
     throw new TransparentSendError('signed-transaction-mismatch', caught);
   }
@@ -663,6 +730,7 @@ const assertSignedTemplateMatches = (
   expectedInputs: readonly Record<string, unknown>[],
   expectedOutputs: readonly Record<string, unknown>[],
   signed: btc.Transaction,
+  network?: NitoNetwork,
 ) => {
   if (
     signed.inputsLength !== expectedInputs.length ||
@@ -688,7 +756,7 @@ const assertSignedTemplateMatches = (
     const actual = signed.getOutput(index) as Record<string, unknown>;
     if (
       BigInt(String(expected.amount)) !== BigInt(String(actual.amount)) ||
-      outputScriptHex(expected) !== outputScriptHex(actual)
+      outputScriptHex(expected, network) !== outputScriptHex(actual, network)
     ) {
       throw new TransparentSendError('signed-transaction-mismatch');
     }
@@ -716,12 +784,14 @@ const signTransactionTemplate = async ({
   transaction,
   sources,
   signPsbt,
+  shield,
 }: {
   sessionId: string;
   snapshot: TransparentWalletSnapshot;
   transaction: btc.Transaction;
   sources: readonly PreparedSpendableInput[];
   signPsbt: TransparentPsbtSigner;
+  shield?: ShieldRequest;
 }) => {
   const expectedInputs = Array.from(
     { length: transaction.inputsLength },
@@ -736,17 +806,21 @@ const signTransactionTemplate = async ({
       sessionId,
       bytesToBase64(transaction.toPSBT(0)),
       sessionSignersFor(snapshot, sources),
+      shield,
     );
     const signedTransaction = btc.Transaction.fromPSBT(
       base64ToBytes(signed.psbtBase64),
+      { allowLegacyWitnessUtxo: sources.some(({ signer }) => signer.privateParent !== undefined) },
     );
     assertSignedTemplateMatches(
       expectedInputs,
       expectedOutputs,
       signedTransaction,
+      snapshot.network,
     );
     signedTransaction.finalize();
-    return signedTransaction;
+    if (Boolean(shield) !== Boolean(signed.shield)) throw new TransparentSendError('signed-transaction-mismatch');
+    return { signedTransaction, envelope: signed.shield };
   } catch (caught) {
     if (caught instanceof TransparentSendError) throw caught;
     throw new TransparentSendError('signature-invalid', caught);
@@ -760,6 +834,7 @@ const buildTransparentTx = async ({
   signPsbt,
   feePerVbyte = DEFAULT_FEE_PER_VBYTE,
   changeAddress,
+  getShieldAnchor,
   optimizeSelection = true,
 }: {
   sessionId: string;
@@ -768,6 +843,7 @@ const buildTransparentTx = async ({
   signPsbt: TransparentPsbtSigner;
   feePerVbyte?: bigint;
   changeAddress?: string;
+  getShieldAnchor?: () => Promise<string>;
   optimizeSelection?: boolean;
 }): Promise<PreparedTransparentTx> => {
   if (sessionId.trim() === '') {
@@ -779,6 +855,7 @@ const buildTransparentTx = async ({
     outputs,
     feePerVbyte,
     changeAddress: resolveChangeAddress(snapshot, changeAddress),
+    network: snapshot.network,
     optimizeSelection,
   });
   if (!selected?.tx) throw new TransparentSendError('insufficient-funds');
@@ -786,22 +863,21 @@ const buildTransparentTx = async ({
     selected.inputs as Record<string, unknown>[],
     spendable,
   );
-  let signedTransaction: btc.Transaction;
-  try {
-    signedTransaction = await signTransactionTemplate({
-      sessionId,
-      snapshot,
-      transaction: selected.tx,
-      sources,
-      signPsbt,
-    });
-  } catch (caught) {
-    if (caught instanceof TransparentSendError) throw caught;
-    throw new TransparentSendError('signature-invalid', caught);
+  const shieldRecipients = outputs.filter(output => isOrchardRecipient(output.address, snapshot.network))
+    .map(output => ({ orchardRawHex: decodeOrchardAddress(output.address, snapshot.network ?? 'mainnet'), amountSats: output.amount.toString() }));
+  if (shieldRecipients.length && !getShieldAnchor) throw new TransparentSendError('signing-material-unavailable');
+  const { signedTransaction, envelope } = await signTransactionTemplate({
+    sessionId, snapshot, transaction: selected.tx, sources, signPsbt,
+    shield: shieldRecipients.length && getShieldAnchor ? {
+      expectedRoot: await getShieldAnchor(), recipients: shieldRecipients, feeSats: selected.fee.toString(),
+    } : undefined,
+  });
+  const payment = envelope ? assembleShieldTransaction(signedTransaction, envelope) : undefined;
+  if (payment && payment.shieldedSats !== shieldRecipients.reduce((sum, output) => sum + BigInt(output.amountSats), BigInt(0))) {
+    throw new TransparentSendError('signed-transaction-mismatch');
   }
-  if (signedTransaction.hex.length / 2 > 100_000) {
-    throw new TransparentSendError('transaction-too-large');
-  }
+  const hex = payment?.hex ?? signedTransaction.hex;
+  if ((payment?.weight ?? signedTransaction.weight) > MAX_STANDARD_TX_WEIGHT) throw new TransparentSendError('transaction-too-large');
 
   const ownedAddressByScript = new Map(
     snapshot.addresses.map((owner) => [
@@ -811,7 +887,7 @@ const buildTransparentTx = async ({
   );
   const walletOutputs = (selected.outputs as Record<string, unknown>[]).flatMap(
     (output, vout) => {
-      const address = ownedAddressByScript.get(outputScriptHex(output));
+      const address = ownedAddressByScript.get(outputScriptHex(output, snapshot.network));
       const amount = BigInt(String(output.amount));
       if (!address || amount > BigInt(Number.MAX_SAFE_INTEGER)) return [];
       return [{ vout, valueSats: Number(amount), address }];
@@ -819,11 +895,12 @@ const buildTransparentTx = async ({
   );
 
   return {
-    txid: signedTransaction.id,
-    hex: signedTransaction.hex,
-    feeSats: Number(selected.tx.fee || selected.fee),
+    txid: payment?.txid ?? signedTransaction.id,
+    hex,
+    ...(envelope && { shield: { ...envelope, transparentHex: signedTransaction.hex } }),
+    feeSats: Number(selected.fee),
     inputCount: selected.inputs.length,
-    outputCount: selected.outputs.length,
+    outputCount: selected.outputCount,
     changeUsed: selected.change,
     walletInputs: sources.map(({ signer, valueSats, address }) => ({
       txid: signer.txid,
@@ -837,20 +914,24 @@ const buildTransparentTx = async ({
 
 export const buildTransparentMultiSend = async ({
   sessionId,
+  orchardHeight,
   snapshot,
   outputs,
   signPsbt,
   feePerVbyte = DEFAULT_FEE_PER_VBYTE,
   changeAddress,
+  getShieldAnchor,
 }: {
   sessionId: string;
+  orchardHeight?: number;
   snapshot: TransparentWalletSnapshot;
   outputs: TransparentSendOutput[];
   signPsbt: TransparentPsbtSigner;
   feePerVbyte?: bigint;
   changeAddress?: string;
+  getShieldAnchor?: () => Promise<string>;
 }): Promise<PreparedTransparentSend> => {
-  const recipients = normalizeSendOutputs(outputs);
+  const recipients = normalizeSendOutputs(outputs, snapshot.network, orchardHeight);
   const transaction = await buildTransparentTx({
     sessionId,
     snapshot,
@@ -861,6 +942,7 @@ export const buildTransparentMultiSend = async ({
     signPsbt,
     feePerVbyte,
     changeAddress,
+    getShieldAnchor,
   });
   return { ...transaction, recipients };
 };
@@ -910,12 +992,21 @@ const validateRbfOriginal = (
   returnAddress: string,
 ) => {
   let transaction: btc.Transaction;
+  let shieldedSats = BigInt(0);
+  let originalId: string;
   try {
-    transaction = btc.Transaction.fromRaw(hexToBytes(original.hex));
+    transaction = btc.Transaction.fromRaw(hexToBytes(original.shield?.transparentHex ?? original.hex));
+    originalId = transaction.id;
+    if (original.shield) {
+      const payment = assembleShieldTransaction(transaction, original.shield);
+      if (payment.hex !== original.hex || payment.shieldedSats <= BigInt(0)) throw new Error('Invalid shielding transaction');
+      originalId = payment.txid;
+      shieldedSats = payment.shieldedSats;
+    }
   } catch (caught) {
     throw new TransparentSendError('rbf-original-mismatch', caught);
   }
-  if (transaction.id !== original.txid.toLowerCase()) {
+  if (originalId !== original.txid.toLowerCase()) {
     throw new TransparentSendError('rbf-original-mismatch');
   }
   if (transaction.inputsLength !== original.walletInputs.length) {
@@ -962,7 +1053,7 @@ const validateRbfOriginal = (
     (_, index) => BigInt(String(transaction.getOutput(index).amount)),
   ).reduce((total, amount) => total + amount, BigInt(0));
   if (
-    originalInputSats - originalOutputSats !== BigInt(original.feeSats) ||
+    originalInputSats - originalOutputSats - shieldedSats !== BigInt(original.feeSats) ||
     original.feeSats <= 0
   ) {
     throw new TransparentSendError('rbf-original-mismatch');
@@ -1030,7 +1121,9 @@ export const estimateTransparentRbfCancellation = ({
   validateFeeRate(feePerVbyte);
   const context = validateRbfOriginal(snapshot, original, returnAddress);
   const originalRate = BigInt(
-    Math.ceil(original.feeSats / context.transaction.vsize),
+    Math.ceil(original.feeSats / (original.shield
+      ? shieldTransactionSize(hexToBytes(original.shield.effectsHex)[45]!, context.transaction.vsize)
+      : context.transaction.vsize)),
   );
   const replacementRate = [feePerVbyte, originalRate + BigInt(1)].reduce(
     (highest, candidate) => (candidate > highest ? candidate : highest),
@@ -1106,9 +1199,9 @@ export const buildTransparentRbfCancellation = async ({
   transaction.addOutputAddress(
     quote.returnAddress,
     BigInt(quote.outputSats),
-    NITO_SIGNER_NETWORK,
+    NITO_NETWORKS[snapshot.network ?? 'mainnet'].address,
   );
-  const signedTransaction = await signTransactionTemplate({
+  const { signedTransaction } = await signTransactionTemplate({
     sessionId,
     snapshot,
     transaction,
@@ -1116,7 +1209,7 @@ export const buildTransparentRbfCancellation = async ({
     signPsbt,
   });
   if (
-    signedTransaction.hex.length / 2 > 100_000 ||
+    signedTransaction.weight > MAX_STANDARD_TX_WEIGHT ||
     signedTransaction.vsize > quote.estimatedVbytes ||
     BigInt(quote.feeSats) <
       quote.feePerVbyte * BigInt(signedTransaction.vsize) ||
@@ -1202,13 +1295,14 @@ const calculateMaxEqualSplit = ({
       feePerVbyte,
       changeAddress: toAddress,
       optimizeSelection: false,
+      network: snapshot.network,
     });
     if (selected?.tx) {
       best = {
         perOutput,
-        feeSats: Number(selected.tx.fee || selected.fee),
+        feeSats: Number(selected.fee),
         inputCount: selected.inputs.length,
-        outputCount: selected.outputs.length,
+        outputCount: selected.outputCount,
         changeUsed: selected.change,
       };
       low = perOutput + BigInt(1);
@@ -1365,9 +1459,6 @@ export const buildTransparentConsolidation = async ({
       transaction.changeUsed
     ) {
       throw new TransparentSendError('signed-transaction-mismatch');
-    }
-    if (transaction.hex.length / 2 > 100_000) {
-      throw new TransparentSendError('consolidation-too-large');
     }
     transactions.push(transaction);
   }

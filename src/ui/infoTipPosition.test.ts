@@ -45,4 +45,12 @@ describe('question-mark help placement', () => {
       positionInfoTip(anchor, { ...popup, height: 700 }, phone, true),
     ).toEqual({ left: 61, top: 116, maxHeight: 448 });
   });
+
+  it('aligns the faucet help to the end of the button on desktop and centers it on a phone', () => {
+    expect(positionInfoTip(anchor, popup, desktop, false, true).left).toBe(132);
+    const phone = { ...desktop, width: 390, height: 844 };
+    expect(positionInfoTip(anchor, popup, phone, true, true)).toEqual(
+      positionInfoTip(anchor, popup, phone, true),
+    );
+  });
 });

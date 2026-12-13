@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.19.0 — 2026-12-13
+
+- Add a network switch for Mainnet and Testnet. New sessions start on Mainnet. The network choice and Orchard thread limit last for the current session.
+- Support Bech32x receiving, private payments, change, pending transactions and note consolidation for HD wallets. On Mainnet, scan from block 1,165,432 and enable the controls at block 1,165,433 on the active chain.
+- Show the amount MAX can send with the current notes, the remaining balance and the consolidation fee. Prepare consolidation transactions locally and request a separate confirmation before broadcasting the signed batch.
+- Group transparent Electrum subscriptions and read compact Orchard ranges with a fallback for older servers. Decrypt confirmed actions in parallel on the device, verify the tree in order and show scan progress.
+- Share the session thread limit between scanning and proof generation. Keep the portable proof engine available for browsers without shared memory.
+- Verify ECDSA and Schnorr signatures before returning them. Require fresh auxiliary randomness for BIP340 signing.
+
 ## 1.4.10
 
 - Serve JavaScript, CSS and WebAssembly with gzip to browsers that support it.

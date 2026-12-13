@@ -24,6 +24,7 @@ const requiredFragments = [
   "connect-src 'self'",
   'wss://electrum1.nito.network:50005',
   'wss://electrum1.nitopool.online:50005',
+  'wss://electrum.testnet.nito.network:51005',
   'Cross-Origin-Embedder-Policy: require-corp',
   'Cross-Origin-Opener-Policy: same-origin',
   'Referrer-Policy: no-referrer',
@@ -50,6 +51,7 @@ const requiredWorkerFragments = [
   "connect-src 'self'",
   'wss://electrum1.nito.network:50005',
   'wss://electrum1.nitopool.online:50005',
+  'wss://electrum.testnet.nito.network:51005',
   'Content-Security-Policy',
   'Cross-Origin-Embedder-Policy',
   'require-corp',
@@ -180,29 +182,16 @@ for (const path of artifactFiles.filter((candidate) => {
   }
 }
 
-const wasmPath = resolve(
-  'dist',
-  'client',
-  'wasm',
-  'nito_wallet_crypto_web.wasm',
-);
-const wasmChecksum = createHash('sha256')
-  .update(readFileSync(wasmPath))
-  .digest('hex');
-const checksumFile = readFileSync(`${wasmPath}.sha256`, 'utf8').trim();
-const wasmBaseline = JSON.parse(
-  readFileSync(
-    resolve('native', 'nito-wallet-crypto-web', 'wasm-checksum.json'),
-    'utf8',
-  ),
-);
-if (
-  checksumFile !== `${wasmChecksum}  nito_wallet_crypto_web.wasm` ||
-  wasmBaseline.sha256 !== wasmChecksum
-) {
-  throw new Error(
-    'Built WASM does not match its checksum and reviewed baseline.',
-  );
+const wasmBaseline = JSON.parse(readFileSync(resolve('native/nito-wallet-crypto-web/wasm-checksum.json'), 'utf8'));
+for (const [name, expected] of [
+  ['nito_wallet_crypto_web.wasm', wasmBaseline.sha256],
+  ['nito_orchard_prover.wasm', wasmBaseline.proverSha256],
+]) {
+  const path = resolve('dist', 'client', 'wasm', name);
+  const checksum = createHash('sha256').update(readFileSync(path)).digest('hex');
+  if (checksum !== expected || readFileSync(`${path}.sha256`, 'utf8').trim() !== `${checksum}  ${name}`) {
+    throw new Error(`Built ${name} does not match its reviewed checksum.`);
+  }
 }
 
 const artifactManifest = artifactFiles

@@ -186,7 +186,9 @@ describe('HdAddressManager', () => {
 
   it('preserves scan coverage after selecting a lower unused index', async () => {
     const manager = new HdAddressManager('test', deriveAddresses);
-    const known = [{ ...SEQUENCE, ownerKind: 'hd', index: 5, used: true }] as ScannedAddress[];
+    const known = [
+      { ...SEQUENCE, ownerKind: 'hd', accountPath: "m/84'/0'/0'", index: 5, used: true },
+    ] as ScannedAddress[];
     await manager.currentOrPrimary(SEQUENCE, []);
     expect((await manager.currentOrReserve(SEQUENCE, known)).index).toBe(6);
     expect((await manager.reserveNew(SEQUENCE, known)).index).toBe(1);
@@ -198,7 +200,7 @@ describe('HdAddressManager', () => {
     const sequence = { ...SEQUENCE, branch: 'internal' as const };
     const manager = new HdAddressManager('test', deriveAddresses);
     const known = [
-      { ...sequence, ownerKind: 'hd', index: 5, used: true },
+      { ...sequence, ownerKind: 'hd', accountPath: "m/84'/0'/0'", index: 5, used: true },
     ] as ScannedAddress[];
     expect((await manager.reserveNew(sequence, known)).index).toBe(6);
     expect((await manager.reserveNew(sequence, known)).index).toBe(7);

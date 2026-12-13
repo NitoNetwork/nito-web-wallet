@@ -1,11 +1,12 @@
 'use client';
 
 import { useLayoutEffect, useRef } from 'react';
+import type { LanguageCode } from '@/src/i18n';
 import { fitBalanceFontSize } from '@/src/ui/fitBalance';
 import { formatNitoAmount } from '@/src/ui/formatNito';
 
-export function WalletBalance({ satoshis }: { satoshis: number | bigint }) {
-  const amount = formatNitoAmount(satoshis);
+export function WalletBalance({ language, satoshis }: { language: LanguageCode; satoshis: number | bigint }) {
+  const amount = formatNitoAmount(satoshis, { language });
   const containerRef = useRef<HTMLParagraphElement>(null);
   const lineRef = useRef<HTMLSpanElement>(null);
   const amountRef = useRef<HTMLSpanElement>(null);

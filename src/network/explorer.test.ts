@@ -8,6 +8,9 @@ describe('NITO explorer links', () => {
     expect(nitoTransactionExplorerUrl(txid)).toBe(
       `https://mempool-explorer.nito.network/tx/${txid.toLowerCase()}`,
     );
+    expect(nitoTransactionExplorerUrl(txid, 'testnet')).toBe(
+      `https://testnet-explorer.nito.network/tx/${txid.toLowerCase()}`,
+    );
   });
 
   it('rejects malformed transaction identifiers', () => {

@@ -1,3 +1,9 @@
+import { hexToBytes } from '@noble/hashes/utils.js';
+import type { OrchardBatch, OrchardBatchResult } from '../network/orchardCompact';
+
+export const SCAN_RECORD_BYTES = 148;
+export const SCAN_MATCH_BYTES = 49;
+const SCAN_KEY_BYTES = 192;
 const MAX_WASM_STRING_BYTES = 16 * 1024 * 1024;
 const WEB_CRYPTO_RANDOM_CHUNK_BYTES = 65_536;
 
@@ -7,6 +13,8 @@ type WasmCryptoExports = WebAssembly.Exports & {
   nito_wallet_crypto_free(pointer: number): void;
   nito_wallet_crypto_free_bytes(pointer: number, length: number): void;
   nito_wallet_crypto_invoke(operation: number, request: number): number;
+  nito_orchard_lane?(op: number, start: number, pointer: number, length: number): number;
+  nito_orchard_scan?(pointer: number, length: number): number;
 };
 
 type CryptoEnvelope<T> =
@@ -25,7 +33,7 @@ export class NitoCryptoError extends Error {
   }
 }
 
-function isWasmCryptoExports(value: WebAssembly.Exports): value is WasmCryptoExports {
+export function isWasmCryptoExports(value: WebAssembly.Exports): value is WasmCryptoExports {
   const candidate = value as Partial<WasmCryptoExports>;
   return (
     candidate.memory instanceof WebAssembly.Memory &&
@@ -58,13 +66,100 @@ function readNullTerminatedUtf8(memory: WebAssembly.Memory, pointer: number): st
       'The WASM core returned an unterminated or oversized response.',
     );
   }
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(pointer, end));
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  if (memory.buffer instanceof ArrayBuffer) return decoder.decode(bytes.subarray(pointer, end));
+  const copy = bytes.slice(pointer, end);
+  try {
+    return decoder.decode(copy);
+  } finally {
+    copy.fill(0);
+  }
 }
 
 export class NitoWasmCrypto {
+  private disposed = false;
+  private progress?: (percent: number) => void;
+  reportProofProgress(percent: number): void { this.progress?.(percent); }
   constructor(private readonly exports: WasmCryptoExports) {}
 
-  invoke<T>(operation: string, request: unknown): T {
+  dispose(): void {
+    this.disposed = true;
+    new Uint8Array(this.exports.memory.buffer).fill(0);
+  }
+
+  // Fixed-size binary inputs are scoped to this synchronous call. The WASM
+  // allocator and the calculation may both grow memory, invalidating views.
+  private withBuffer<T>(size: number, run: (pointer: number, buffer: Uint8Array) => T): T {
+    if (this.disposed) throw new NitoCryptoError('SESSION_LOCKED', 'The cryptographic session ended.');
+    const pointer = this.exports.nito_wallet_crypto_alloc(size);
+    if (!pointer) throw new NitoCryptoError('WASM_ALLOCATION_FAILED', 'Cannot allocate reader data.');
+    try {
+      return run(pointer, new Uint8Array(this.exports.memory.buffer, pointer, size));
+    } finally {
+      new Uint8Array(this.exports.memory.buffer, pointer, size).fill(0);
+      this.exports.nito_wallet_crypto_free_bytes(pointer, size);
+    }
+  }
+
+  private runLane(op: number, start: number, pointer: number, size: number) {
+    if (this.exports.nito_orchard_lane?.(op, start, pointer, size) !== 1)
+      throw new NitoCryptoError('INVALID_ORCHARD_BATCH', 'Invalid local Orchard reader input.');
+  }
+
+  // Local worker bootstrap only. No user-facing command can request these bytes.
+  readerContext(): Uint8Array<ArrayBuffer> {
+    return this.withBuffer(SCAN_KEY_BYTES, pointer => {
+      this.runLane(0, 0, pointer, SCAN_KEY_BYTES);
+      return new Uint8Array(this.exports.memory.buffer, pointer, SCAN_KEY_BYTES).slice();
+    });
+  }
+
+  initializeLane(context: Uint8Array) {
+    if (context.length !== SCAN_KEY_BYTES) throw new Error('Invalid reader context.');
+    this.withBuffer(context.length, (pointer, buffer) => {
+      buffer.set(context);
+      this.runLane(1, 0, pointer, buffer.length);
+    });
+  }
+
+  trialDecrypt(start: number, actions: Uint8Array): Uint8Array<ArrayBuffer> {
+    const count = actions.length / SCAN_RECORD_BYTES;
+    if (!Number.isInteger(count) || count < 1 || count > 512 || !Number.isSafeInteger(start) ||
+        start < 0 || start + count > 2 ** 32) throw new Error('Invalid reader range.');
+    return this.withBuffer(actions.length, (pointer, buffer) => {
+      buffer.set(actions);
+      this.runLane(2, start, pointer, buffer.length);
+      return new Uint8Array(this.exports.memory.buffer, pointer, count * SCAN_MATCH_BYTES).slice();
+    });
+  }
+
+  scanBatch({ start, reset, actions, expectedRoot, summarize }: OrchardBatch, matches?: Uint8Array): OrchardBatchResult {
+    const count = actions.length / SCAN_RECORD_BYTES;
+    if (!Number.isSafeInteger(start) || start < 0 || start + count > 2 ** 32 || !Number.isInteger(count) ||
+        count > 512 || (matches && matches.length !== count * SCAN_MATCH_BYTES) ||
+        (expectedRoot !== undefined && expectedRoot.length !== 64)) throw new Error('Invalid scan batch.');
+    const offset = expectedRoot === undefined ? 9 : 41;
+    const size = offset + actions.length + (matches?.length ?? 0);
+    return this.withBuffer(size, (pointer, buffer) => {
+      buffer[0] = (reset ? 1 : 0) | (expectedRoot !== undefined ? 2 : 0) | (summarize ? 4 : 0) | (matches ? 8 : 0);
+      new DataView(buffer.buffer, pointer, size).setBigUint64(1, BigInt(start), true);
+      if (expectedRoot !== undefined) buffer.set(hexToBytes(expectedRoot), 9);
+      buffer.set(actions, offset);
+      if (matches) buffer.set(matches, offset + actions.length);
+      const result = this.exports.nito_orchard_scan?.(pointer, size);
+      if (!result) throw new NitoCryptoError('INVALID_WASM_RESPONSE', 'Invalid Orchard reader response.');
+      try {
+        const envelope: CryptoEnvelope<OrchardBatchResult> = JSON.parse(readNullTerminatedUtf8(this.exports.memory, result));
+        if (!envelope.ok) throw new NitoCryptoError(envelope.error.code, envelope.error.message);
+        return envelope.result;
+      } finally {
+        this.exports.nito_wallet_crypto_free(result);
+      }
+    });
+  }
+
+  invoke<T>(operation: string, request: unknown, onProgress?: (percent: number) => void): T {
+    if (this.disposed) throw new NitoCryptoError('SESSION_LOCKED', 'The cryptographic session ended.');
     if (!/^[A-Za-z][A-Za-z0-9]{0,63}$/u.test(operation)) {
       throw new NitoCryptoError('INVALID_OPERATION', 'Invalid cryptographic operation name.');
     }
@@ -96,6 +191,7 @@ export class NitoWasmCrypto {
       const memory = new Uint8Array(this.exports.memory.buffer);
       memory.set(operationBytes, operationPointer);
       memory.set(requestBytes, requestPointer);
+      this.progress = onProgress;
       responsePointer = this.exports.nito_wallet_crypto_invoke(operationPointer, requestPointer);
       const rawResponse = readNullTerminatedUtf8(this.exports.memory, responsePointer);
       const envelope = JSON.parse(rawResponse) as CryptoEnvelope<T>;
@@ -104,6 +200,7 @@ export class NitoWasmCrypto {
       }
       return envelope.result;
     } finally {
+      this.progress = undefined;
       const currentMemory = new Uint8Array(this.exports.memory.buffer);
       currentMemory.fill(0, operationPointer, operationPointer + operationBytes.length);
       currentMemory.fill(0, requestPointer, requestPointer + requestBytes.length);
@@ -117,12 +214,13 @@ export class NitoWasmCrypto {
 }
 
 export async function instantiateNitoWasmCrypto(
-  source: BufferSource,
+  source: BufferSource | WebAssembly.Module,
   entropySource: WasmEntropySource = fillWithWebCrypto,
 ): Promise<NitoWasmCrypto> {
-  const state: { exports?: WasmCryptoExports } = {};
+  const state: { exports?: WasmCryptoExports; core?: NitoWasmCrypto } = {};
   const imports = {
     nito_crypto: {
+      proof_progress(percent: number) { state.core?.reportProofProgress(percent); },
       fill_random(pointer: number, length: number): number {
         if (!state.exports || pointer < 0 || length <= 0) return 1;
         try {
@@ -147,7 +245,7 @@ export async function instantiateNitoWasmCrypto(
     },
   } satisfies WebAssembly.Imports;
 
-  const wasmModule = await WebAssembly.compile(source);
+  const wasmModule = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
   const instance = await WebAssembly.instantiate(wasmModule, imports);
   if (!isWasmCryptoExports(instance.exports)) {
     throw new NitoCryptoError(
@@ -156,5 +254,6 @@ export async function instantiateNitoWasmCrypto(
     );
   }
   state.exports = instance.exports;
-  return new NitoWasmCrypto(instance.exports);
+  state.core = new NitoWasmCrypto(instance.exports);
+  return state.core;
 }

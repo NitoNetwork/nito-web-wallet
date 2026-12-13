@@ -47,6 +47,7 @@ const CRYPTO_ERROR_KEYS: Readonly<Record<string, TranslationKey>> = {
   INVALID_WASM_MODULE: 'errors.workerUnavailable',
   INVALID_WASM_RESPONSE: 'errors.workerUnavailable',
   WASM_ALLOCATION_FAILED: 'errors.workerUnavailable',
+  INSUFFICIENT_FUNDS: 'errors.send.insufficientFunds',
   INVALID_REQUEST: 'errors.cryptoOperation',
   INVALID_OPERATION: 'errors.cryptoOperation',
   REQUEST_TOO_LARGE: 'errors.cryptoOperation',
@@ -66,6 +67,13 @@ const CRYPTO_ERROR_KEYS: Readonly<Record<string, TranslationKey>> = {
   ELECTRUM_SESSION_UNHEALTHY: 'errors.electrumDisconnected',
   ELECTRUM_DISCONNECTED: 'errors.electrumDisconnected',
   CHAIN_REORG: 'errors.chainReorg',
+  ORCHARD_BUSY: 'errors.freshSyncRequired',
+  ORCHARD_PENDING: 'orchard.waitingOutgoing',
+  ORCHARD_RECIPIENT: 'orchard.invalidRecipient',
+  ORCHARD_AMOUNT: 'orchard.invalidAmount',
+  ORCHARD_FEE: 'errors.send.invalidFee',
+  ORCHARD_PREPARED_STALE: 'errors.snapshotChangedPreview',
+  ORCHARD_WORKER_RESPONSE: 'errors.cryptoOperation',
 };
 
 const ERROR_NAME_KEYS: Readonly<Record<string, TranslationKey>> = {

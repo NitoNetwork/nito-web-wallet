@@ -2,7 +2,9 @@ import {
   HD_ACCOUNT_TEMPLATES,
   type HdAccountKey,
 } from '../domain/wallet-policy';
+import { decodeOrchardAddress, isOrchardRecipient } from '../crypto/orchardAddress';
 import { scriptPubKeyForNitoAddress } from '../network/electrum';
+import type { NitoNetwork } from '../network/nitoNetworks';
 import { TransparentSendError } from './transparentSend';
 
 const PRIORITY: readonly HdAccountKey[] = [
@@ -20,6 +22,7 @@ const PRIORITY: readonly HdAccountKey[] = [
 export function automaticChangeAccount(
   recipientAddresses: readonly string[],
   available: readonly HdAccountKey[],
+  network?: NitoNetwork,
 ): HdAccountKey {
   const recipients = new Set<HdAccountKey>();
   for (const address of recipientAddresses) {
@@ -27,7 +30,11 @@ export function automaticChangeAccount(
       throw new TransparentSendError('recipient-address-required');
     let script: Uint8Array;
     try {
-      script = scriptPubKeyForNitoAddress(address.trim());
+      if (isOrchardRecipient(address, network)) {
+        decodeOrchardAddress(address.trim(), network ?? 'mainnet');
+        continue;
+      }
+      script = scriptPubKeyForNitoAddress(address.trim(), network);
     } catch {
       throw new TransparentSendError('recipient-address-invalid');
     }
@@ -48,6 +55,7 @@ export function automaticChangeAccount(
 export function changeAccountForWallet(
   recipientAddresses: readonly string[],
   wallet: { hd: boolean; primaryAddresses: readonly { scriptType: string }[] },
+  network?: NitoNetwork,
 ): HdAccountKey {
   const available = HD_ACCOUNT_TEMPLATES.filter(
     (template) =>
@@ -60,5 +68,6 @@ export function changeAccountForWallet(
   return automaticChangeAccount(
     recipientAddresses,
     available.map((template) => template.key),
+    network,
   );
 }

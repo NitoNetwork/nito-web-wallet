@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 const accessSource = readFileSync(
   resolve(process.cwd(), 'app/wallet-access-workspace.tsx'),
   'utf8',
-);
+).replace(/\r\n/gu, '\n');
 const workerSource = readFileSync(
   resolve(process.cwd(), 'src/crypto/crypto.worker.ts'),
   'utf8',
@@ -89,10 +89,10 @@ describe('seed lifecycle policy', () => {
     expect(accessSource).toContain('if (!event.currentTarget.open)');
     expect(accessSource).toContain("t('backup.bip39PassphraseSaved')");
     expect(accessSource).toContain(
-      'const creationRequest = clientRef.current.request(',
+      'const creationRequest = cryptoWorker.request(',
     );
     expect(accessSource).toContain(
-      'const importRequest = clientRef.current.request(',
+      'const importRequest = cryptoWorker.request(',
     );
   });
 

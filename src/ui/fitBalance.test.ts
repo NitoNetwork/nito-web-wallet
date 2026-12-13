@@ -68,7 +68,7 @@ describe('responsive total balance', () => {
     'renders every digit of %s satoshis and the currency as real text',
     (satoshis) => {
       const markup = renderToStaticMarkup(
-        createElement(WalletBalance, { satoshis }),
+        createElement(WalletBalance, { satoshis, language: 'fr' }),
       );
       expect(markup).toContain(formatNitoAmount(satoshis));
       expect(markup).toContain('NITO');

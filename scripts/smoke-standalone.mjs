@@ -150,24 +150,16 @@ try {
     throw new Error('Two HTML responses reused the same CSP nonce.');
   }
 
-  const wasmResponse = await fetch(
-    `${origin}/wasm/nito_wallet_crypto_web.wasm`,
-  );
-  if (wasmResponse.status !== 200)
-    throw new Error(`WASM returned ${wasmResponse.status}.`);
-  const servedWasmChecksum = createHash('sha256')
-    .update(Buffer.from(await wasmResponse.arrayBuffer()))
-    .digest('hex');
-  const wasmBaseline = JSON.parse(
-    readFileSync(
-      resolve('native', 'nito-wallet-crypto-web', 'wasm-checksum.json'),
-      'utf8',
-    ),
-  );
-  if (servedWasmChecksum !== wasmBaseline.sha256) {
-    throw new Error(
-      'The isolated standalone server returned an unexpected WASM binary.',
-    );
+  const wasmBaseline = JSON.parse(readFileSync(resolve('native/nito-wallet-crypto-web/wasm-checksum.json'), 'utf8'));
+  for (const [name, expected] of [
+    ['nito_wallet_crypto_web.wasm', wasmBaseline.sha256],
+    ['nito_orchard_prover.wasm', wasmBaseline.proverSha256],
+  ]) {
+    const response = await fetch(`${origin}/wasm/${name}`);
+    const checksum = createHash('sha256').update(Buffer.from(await response.arrayBuffer())).digest('hex');
+    if (!response.ok || !response.headers.get('content-type')?.startsWith('application/wasm') || checksum !== expected) {
+      throw new Error(`The standalone server returned an invalid ${name}.`);
+    }
   }
 
   const workerDirectory = resolve(

@@ -1,6 +1,6 @@
 [package]
 name = "nito-wallet-crypto-web"
-version = "1.4.10"
+version = "1.19.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -9,20 +9,43 @@ publish = false
 name = "nito_wallet_crypto_web"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+proof-progress = []
+
 [dependencies]
 base64 = "0.22.1"
 bip39 = { version = "2.2.0", features = ["zeroize"] }
 bitcoin = { version = "0.32.7", features = ["base64", "serde"] }
 hex = "0.4.3"
+incrementalmerkletree = { version = "=0.8.2", features = ["legacy-api"] }
 pbkdf2 = "0.12.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
 thiserror = "2.0.17"
+zcash_note_encryption = "=0.4.2"
 zeroize = "1.8.2"
+
+# Keep the portable wallet and its single-thread fallback on upstream Orchard.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "wasi")))'.dependencies]
+halo2_gadgets = { version = "=0.5.0", default-features = false }
+orchard = { version = "=0.15.0", default-features = false, features = ["circuit"] }
+rand_chacha = "=0.3.1"
+rand_core = "=0.6.4"
+
+# Only the shared-memory proving worker needs Zakura's parallel circuit backend.
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+orchard = { package = "zakura-orchard", version = "=2.1.0", default-features = false, features = ["circuit", "multicore"] }
+zakura_halo2 = { package = "zakura-halo2-proofs", version = "=2.2.0", default-features = false }
+rand_chacha = { version = "=0.10.0", default-features = false }
+rand_core = { version = "=0.10.1", default-features = false }
+rayon = "=1.11.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.4.3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_compat = { package = "getrandom", version = "=0.2.17", features = ["custom"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values(any()))'] }
@@ -33,3 +56,7 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = "symbols"
+
+[profile.prover]
+inherits = "release"
+opt-level = 3

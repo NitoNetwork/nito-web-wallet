@@ -1,12 +1,14 @@
 import type { DerivedAddress } from '../crypto/workerProtocol';
 import {
   deriveHdPath,
+  hdAccountForNetwork,
   HD_ACCOUNT_TEMPLATES,
   LEGACY_ACCOUNT_ONE_TEMPLATES,
   type HdAddressSequence,
   type HdScanRequirement,
 } from '../domain/wallet-policy';
 import { scriptPubKeyForNitoAddress } from '../network/electrum';
+import type { NitoNetwork } from '../network/nitoNetworks';
 import type { HdAddressDeriver, ScannedAddress } from './transparentScan';
 
 export type IssuedHdAddress = HdAddressSequence & {
@@ -25,7 +27,7 @@ const bytesToHex = (value: Uint8Array) =>
 const sequenceId = (sequence: HdAddressSequence) =>
   `${sequence.account}:${sequence.accountKey}:${sequence.branch}`;
 
-const templateFor = (sequence: HdAddressSequence) => {
+const templateFor = (sequence: HdAddressSequence, network: NitoNetwork) => {
   const accountPathSuffix = `/${sequence.account}'`;
   const template = ALL_TEMPLATES.find(
     (candidate) =>
@@ -33,18 +35,18 @@ const templateFor = (sequence: HdAddressSequence) => {
       candidate.accountPath.endsWith(accountPathSuffix),
   );
   if (!template) throw new Error('Unsupported HD address sequence.');
-  return template;
+  return hdAccountForNetwork(template, network);
 };
 
 const lastUsedIndex = (
   addresses: readonly ScannedAddress[],
+  accountPath: string,
   sequence: HdAddressSequence,
 ) =>
   addresses.reduce(
     (highest, address) =>
       address.ownerKind === 'hd' &&
-      address.account === sequence.account &&
-      address.accountKey === sequence.accountKey &&
+      address.accountPath === accountPath &&
       address.branch === sequence.branch &&
       address.used
         ? Math.max(highest, address.index)
@@ -54,14 +56,14 @@ const lastUsedIndex = (
 
 const knownAddressAtIndex = (
   addresses: readonly ScannedAddress[],
+  accountPath: string,
   sequence: HdAddressSequence,
   index: number,
 ): Extract<ScannedAddress, { ownerKind: 'hd' }> | undefined =>
   addresses.find(
     (address): address is Extract<ScannedAddress, { ownerKind: 'hd' }> =>
       address.ownerKind === 'hd' &&
-      address.account === sequence.account &&
-      address.accountKey === sequence.accountKey &&
+      address.accountPath === accountPath &&
       address.branch === sequence.branch &&
       address.index === index,
   );
@@ -70,6 +72,7 @@ const validateDerivedAddress = (
   derived: readonly DerivedAddress[],
   expectedPath: string,
   expectedScriptType: DerivedAddress['scriptType'],
+  network: NitoNetwork,
 ) => {
   if (derived.length !== 1)
     throw new Error('Address derivation returned a partial batch.');
@@ -81,7 +84,7 @@ const validateDerivedAddress = (
     address.address.trim() === '' ||
     !isHex(address.publicKeyHex) ||
     !isHex(address.scriptHex) ||
-    bytesToHex(scriptPubKeyForNitoAddress(address.address)) !==
+    bytesToHex(scriptPubKeyForNitoAddress(address.address, network)) !==
       address.scriptHex.toLowerCase()
   ) {
     throw new Error(
@@ -100,6 +103,7 @@ export class HdAddressManager {
   constructor(
     private readonly sessionId: string,
     private readonly deriveAddresses: HdAddressDeriver,
+    private readonly network: NitoNetwork = 'mainnet',
   ) {}
 
   scanRequirements = async (): Promise<HdScanRequirement[]> =>
@@ -133,7 +137,8 @@ export class HdAddressManager {
     knownAddresses: readonly ScannedAddress[],
   ): Promise<IssuedHdAddress> {
     const current = this.issued.get(sequenceId(sequence));
-    const usedThrough = lastUsedIndex(knownAddresses, sequence);
+    const { accountPath } = templateFor(sequence, this.network);
+    const usedThrough = lastUsedIndex(knownAddresses, accountPath, sequence);
     if (current && current.index > usedThrough) return current;
     return this.deriveOrReuseKnown(sequence, usedThrough + 1, knownAddresses);
   }
@@ -153,13 +158,13 @@ export class HdAddressManager {
     sequence: HdAddressSequence,
     knownAddresses: readonly ScannedAddress[],
   ): Promise<IssuedHdAddress> {
+    const { accountPath } = templateFor(sequence, this.network);
     if (sequence.branch === 'external') {
       const unavailable = new Set(this.issuedIndices.get(sequenceId(sequence)));
       for (const address of knownAddresses) {
         if (
           address.ownerKind === 'hd' &&
-          address.account === sequence.account &&
-          address.accountKey === sequence.accountKey &&
+          address.accountPath === accountPath &&
           address.branch === sequence.branch &&
           address.used
         ) {
@@ -172,7 +177,7 @@ export class HdAddressManager {
     }
     const current = this.issued.get(sequenceId(sequence));
     const index = Math.max(
-      lastUsedIndex(knownAddresses, sequence) + 1,
+      lastUsedIndex(knownAddresses, accountPath, sequence) + 1,
       (current?.index ?? -1) + 1,
     );
     return this.deriveOrReuseKnown(sequence, index, knownAddresses);
@@ -183,14 +188,14 @@ export class HdAddressManager {
     index: number,
     knownAddresses: readonly ScannedAddress[],
   ): Promise<IssuedHdAddress> {
-    const template = templateFor(sequence);
+    const template = templateFor(sequence, this.network);
     const path = deriveHdPath(template, sequence.branch, index);
-    const known = knownAddressAtIndex(knownAddresses, sequence, index);
+    const known = knownAddressAtIndex(knownAddresses, template.accountPath, sequence, index);
     if (known) {
       const issued = {
         ...sequence,
         index,
-        ...validateDerivedAddress([known], path, template.scriptType),
+        ...validateDerivedAddress([known], path, template.scriptType, this.network),
       };
       this.remember(issued);
       return issued;
@@ -202,7 +207,7 @@ export class HdAddressManager {
     sequence: HdAddressSequence,
     index: number,
   ): Promise<IssuedHdAddress> {
-    const template = templateFor(sequence);
+    const template = templateFor(sequence, this.network);
     const path = deriveHdPath(template, sequence.branch, index);
     const derived = await this.deriveAddresses(this.sessionId, [
       { path, scriptType: template.scriptType },
@@ -210,7 +215,7 @@ export class HdAddressManager {
     const issued = {
       ...sequence,
       index,
-      ...validateDerivedAddress(derived, path, template.scriptType),
+      ...validateDerivedAddress(derived, path, template.scriptType, this.network),
     };
     this.remember(issued);
     return issued;

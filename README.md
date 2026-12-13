@@ -3,7 +3,7 @@
 [![Version](assets/version-badge.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-NITO Web Wallet is a self-custodial browser wallet for transparent NITO transactions. Wallet secrets are handled locally and are never sent to an application server.
+NITO Web Wallet is a self-custodial browser wallet for NITO transactions. Wallet secrets are handled locally and are never sent to an application server.
 
 [Open the wallet](https://wallet.nito.network/) · [Self-hosting guide](deploy/README.md)
 
@@ -14,7 +14,10 @@ NITO Web Wallet is a self-custodial browser wallet for transparent NITO transact
 - Receive with Legacy, P2SH, Bech32, or Taproot HD addresses; Taproot is the default.
 - Send to multiple recipients, consolidate UTXOs, and attempt RBF cancellation.
 - Track spendable, pending, and immature mining balances across supported addresses.
+- Choose Mainnet or Testnet before opening the wallet or switch during a session. Locking or reloading resets the choice to Mainnet.
+- HD wallets can receive Bech32x payments and send from either balance on Testnet. On Mainnet these controls open at block 1,165,433. The wallet scans from block 1,165,432 to include the first eligible payments and hides Orchard again if the active chain rolls back below 1,165,433. To recover older preview addresses, use the manual address search in Settings.
 - Browse UTXOs with owning addresses, address types, confirmations, and local dates.
+- When Orchard is active, HD wallets can set a shared thread limit for scanning and proof generation in Settings. Automatic mode uses at most two threads on phones and memory-constrained devices, or up to sixteen on desktop. A manual limit applies to the next scan batch or proof in this session. The wallet can use fewer threads when necessary.
 - Use nine interface languages without restarting or rescanning the wallet.
 
 ## Installation
@@ -32,6 +35,7 @@ NITO Web Wallet is a self-custodial browser wallet for transparent NITO transact
 git clone https://github.com/NitoNetwork/nito-web-wallet.git
 cd nito-web-wallet
 rustup target add wasm32-unknown-unknown
+rustup toolchain install nightly-2026-10-24 --profile minimal --target wasm32-wasip1-threads
 npm ci
 npm run dev
 ```
@@ -39,6 +43,8 @@ npm run dev
 Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in your browser. The `dev` command builds the application and starts the local server; it does not provide hot reload. Stop the server and rerun the command after source changes.
 
 ## Build & Deployment
+
+The shared-memory proof worker uses Zakura Orchard 2.1.0 and Halo2 2.2.0 with the Nito Orchard v2 circuit. The portable wallet module uses Orchard 0.15.0 for scanning and as a fallback prover. Keep the locked circuit versions and verify generated transactions with Nito Core before changing either dependency. The progress bar shows completed proof stages. Stages can take different amounts of time.
 
 ```bash
 npm run build

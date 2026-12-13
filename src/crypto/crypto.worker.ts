@@ -1,3 +1,4 @@
+import { signSessionPsbt } from './signSessionPsbt';
 import {
   deriveEmailCredentialMnemonic,
   normalizeEmail,
@@ -5,6 +6,13 @@ import {
 } from '../compat/email-credentials';
 import { HD_ACCOUNT_TEMPLATES, deriveHdPath } from '../domain/wallet-policy';
 import { normalizeBip39Passphrase } from './bip39Passphrase';
+// oxlint-disable-next-line import/default -- Vite bundles this module as a dedicated worker.
+import OrchardProverWorker from './orchard-prover.worker?worker';
+import type { OrchardProverJob } from './orchard-prover.worker';
+import { extraProofTimeMs } from './workerProtocol';
+import { OrchardScanPool } from './orchardScanPool';
+import { MAX_ORCHARD_THREADS, orchardThreadBudget, smallerPool } from './orchardThreads';
+import { encodeOrchardAddress } from './orchardAddress';
 import {
   decodeBip39SessionSecret,
   encodeBip39SessionSecret,
@@ -27,6 +35,7 @@ import type {
   CryptoWorkerCapabilities,
   CryptoWorkerCommand,
   CryptoWorkerRequest,
+  CryptoWorkerProgress,
   CryptoWorkerResponse,
   DerivedAddress,
   PrivateKeyInfo,
@@ -39,7 +48,7 @@ type CryptoWorkerScope = {
     type: 'message',
     listener: (event: MessageEvent<unknown>) => void,
   ): void;
-  postMessage(message: CryptoWorkerResponse): void;
+  postMessage(message: CryptoWorkerResponse | CryptoWorkerProgress): void;
   close(): void;
 };
 
@@ -77,13 +86,28 @@ const WASM_URL = new URL(
 );
 const CAPABILITIES: CryptoWorkerCapabilities = {
   abiVersion: 1,
-  transparentOnly: true,
+  orchard: true,
   sources: ['bip39-hd', 'single-private-key', 'email-credentials'],
   scriptTypes: ['p2pkh', 'p2sh-p2wpkh', 'p2wpkh', 'p2tr'],
   maxDerivationIndex: 9_999,
 };
 
+let compiledModule: Promise<WebAssembly.Module> | undefined;
+// Only compiled public instructions are shared. Every prover owns its memory and keys.
+let compiledProverModule: WebAssembly.Module | undefined;
 let cryptoPromise: Promise<NitoWasmCrypto> | undefined;
+let prover: Worker | undefined;
+let requestedThreads = 0;
+let runningThreads = 0;
+let retryThreads: number | undefined;
+const threadFailures = new WeakMap<Worker, Int32Array>();
+let activeDefaultProofs = 0;
+let proverReady: Promise<Worker | NitoWasmCrypto> | undefined;
+let orchardCore: Promise<NitoWasmCrypto> | undefined;
+let readerReady: Promise<NitoWasmCrypto> | undefined;
+let scanPool: OrchardScanPool | undefined;
+let proverLifetime = new AbortController();
+let consolidationPool: { group: string; workers: Worker[]; controller: AbortController } | undefined;
 let activeSession: ActiveSession | undefined;
 
 const BIP39_VAULT_CONTEXT = 'nito-wallet-web:bip39-session:v2';
@@ -92,7 +116,7 @@ const emailVaultContext = (email: string) =>
   `nito-wallet-web:email-session:v1:${email}`;
 
 async function loadCrypto(): Promise<NitoWasmCrypto> {
-  cryptoPromise ??= (async () => {
+  compiledModule ??= (async () => {
     const response = await fetch(WASM_URL, {
       cache: 'no-store',
       credentials: 'same-origin',
@@ -105,12 +129,252 @@ async function loadCrypto(): Promise<NitoWasmCrypto> {
       );
     }
     const bytes = await response.arrayBuffer();
-    return instantiateNitoWasmCrypto(bytes);
+    return WebAssembly.compile(bytes);
   })();
-  return cryptoPromise;
+  return cryptoPromise ??= compiledModule.then(module => instantiateNitoWasmCrypto(module));
+}
+
+class OrchardThreadFault extends NitoCryptoError {}
+
+function proverRequest(worker: Worker, job: OrchardProverJob, onProgress?: (percent: number) => void, signal = proverLifetime.signal, startupMs = 110_000): Promise<unknown> {
+  signal.throwIfAborted();
+  const { port1, port2 } = new MessageChannel();
+  const defaultProof = worker === prover && 'command' in job;
+  if (defaultProof) activeDefaultProofs += 1;
+  let fail: () => void;
+  let watchdog: ReturnType<typeof setTimeout>;
+  let faultCheck: ReturnType<typeof setInterval> | undefined;
+  return new Promise((resolve, reject) => {
+    const stop = (trapped: boolean) => {
+      worker.terminate();
+      if (prover === worker) {
+        prover = undefined;
+        if (defaultProof) {
+          retryThreads = runningThreads > 1 ? Math.min(2, smallerPool(runningThreads)) : 0;
+          proverReady = undefined;
+        }
+      }
+      const Failure = trapped ? OrchardThreadFault : NitoCryptoError;
+      reject(new Failure('CRYPTO_WORKER_TERMINATED', 'The Orchard prover stopped.'));
+    };
+    fail = () => stop(false);
+    watchdog = setTimeout(fail, 'command' in job ? 110_000 + extraProofTimeMs(job.command) : startupMs);
+    // A thread can trap while its WASM parent is blocked waiting for that thread.
+    const failure = threadFailures.get(worker);
+    if (failure) faultCheck = setInterval(() => {
+      if (Atomics.load(failure, 0)) stop(true);
+    }, 250);
+    worker.addEventListener('error', fail, { once: true });
+    signal.addEventListener('abort', fail, { once: true });
+    port1.onmessageerror = fail;
+    port1.onmessage = ({ data }) => {
+      if ('percent' in data) onProgress?.(data.percent);
+      else if (data.error?.code === 'CRYPTO_WORKER_TERMINATED' || data.error?.code === 'WASM_ALLOCATION_FAILED') stop(true);
+      else if (data.error) reject(new NitoCryptoError(data.error.code, data.error.message));
+      else resolve(data.result);
+    };
+    worker.postMessage(job, [port2]);
+  }).finally(() => {
+    if (defaultProof) activeDefaultProofs -= 1;
+    clearTimeout(watchdog);
+    clearInterval(faultCheck);
+    worker.removeEventListener('error', fail);
+    signal.removeEventListener('abort', fail);
+    port1.close();
+    port2.close();
+  });
+}
+
+async function loadProverModule(signal: AbortSignal): Promise<WebAssembly.Module | undefined> {
+  if (compiledProverModule) return compiledProverModule;
+  if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') return;
+  try {
+    const response = await fetch('/wasm/nito_orchard_prover.wasm', {
+      redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    });
+    if (response.ok) return await WebAssembly.compileStreaming(response);
+  } catch {
+    signal.throwIfAborted();
+  }
+}
+
+async function warmWorker(worker: Worker, module: WebAssembly.Module, threadedModule: WebAssembly.Module | undefined,
+  threads: number, signal: AbortSignal) {
+  if (!threadedModule || !threads) {
+    await proverRequest(worker, { module }, undefined, signal, 30_000);
+    return;
+  }
+  const failure = new Int32Array(new SharedArrayBuffer(4));
+  threadFailures.set(worker, failure);
+  const ready = await proverRequest(worker, { module, threadedModule, threads, failure }, undefined, signal,
+    threads <= 2 ? 15_000 : 10_000);
+  if (ready !== true) throw new Error('Orchard thread pool unavailable.');
+}
+
+async function startProver(budget: number): Promise<Worker | undefined> {
+  const lifetime = proverLifetime.signal;
+  const wasmModule = await compiledModule;
+  if (!wasmModule || lifetime.aborted || typeof Worker !== 'function') return undefined;
+  const threadedModule = budget ? await loadProverModule(lifetime) : undefined;
+  lifetime.throwIfAborted();
+  if (threadedModule) compiledProverModule = threadedModule;
+  // Retry the entire warm-up, including the proving key. A failed WASM heap
+  // must never be reused. No signing request or vault has been sent yet.
+  for (let count = threadedModule ? budget : 0; ; count = count > 1 ? smallerPool(count) : 0) {
+    const worker = new OrchardProverWorker({ name: 'nito-orchard-prover' });
+    prover = worker;
+    try {
+      await warmWorker(worker, wasmModule, threadedModule, count, lifetime);
+      lifetime.throwIfAborted();
+      runningThreads = count || 1;
+      worker.addEventListener('error', () => {
+        worker.terminate();
+        if (prover === worker) {
+          prover = undefined;
+          proverReady = undefined;
+        }
+      }, { once: true });
+      return worker;
+    } catch {
+      if (prover === worker) {
+        worker.terminate();
+        prover = undefined;
+      }
+      lifetime.throwIfAborted();
+      if (!count) return undefined;
+    }
+  }
+}
+
+function sessionCore() {
+  const signal = proverLifetime.signal;
+  // An independent WASM memory lets us erase the Orchard keys on a network switch.
+  return orchardCore ??= (async () => {
+    const wasmModule = await compiledModule;
+    if (!wasmModule) throw new Error('Cryptographic module unavailable.');
+    const wasm = await instantiateNitoWasmCrypto(wasmModule);
+    signal.throwIfAborted();
+    signal.addEventListener('abort', () => wasm.dispose(), { once: true });
+    return wasm;
+  })().catch(error => {
+    if (!signal.aborted) orchardCore = undefined;
+    throw error;
+  });
+}
+
+function getProver(budget: number) {
+  if (consolidationPool) throw new NitoCryptoError('ORCHARD_BUSY', 'Orchard consolidation is in progress.');
+  const signal = proverLifetime.signal;
+  if (proverReady && requestedThreads !== budget) {
+    if (activeDefaultProofs || !runningThreads) throw new NitoCryptoError('ORCHARD_BUSY', 'Orchard prover is busy.');
+    prover?.terminate();
+    prover = undefined;
+    proverReady = undefined;
+  }
+  if (!proverReady) {
+    if (requestedThreads !== budget) retryThreads = undefined;
+    requestedThreads = budget;
+    runningThreads = 0;
+  }
+  return proverReady ??= (async () => {
+    const worker = await startProver(retryThreads ?? budget).catch(() => undefined);
+    signal.throwIfAborted();
+    if (worker) return worker;
+    const wasm = await sessionCore();
+    signal.throwIfAborted();
+    wasm.invoke('warmOrchardProver', {});
+    runningThreads = 1;
+    return wasm;
+  })().catch(error => {
+    if (!signal.aborted) proverReady = undefined;
+    throw error;
+  });
+}
+
+function getReader(session: ActiveSession) {
+  if (session.source === 'single-private-key') throw new NitoCryptoError('NOT_HD_WALLET', 'Orchard scanning requires an HD wallet.');
+  const signal = proverLifetime.signal;
+  return readerReady ??= (async () => {
+    const wasm = await sessionCore();
+    signal.throwIfAborted();
+    let plaintext = await decryptSecretVault(session.secretVault);
+    try {
+      signal.throwIfAborted();
+      const secret = session.source === 'bip39-hd' ? decodeBip39SessionSecret(plaintext)
+        : { version: 1 as const, mnemonic: plaintext, bip39Passphrase: '' };
+      try {
+        wasm.invoke('prepareOrchardReader', { mnemonic: secret.mnemonic, bip39Passphrase: secret.bip39Passphrase });
+      } finally {
+        wipeBip39SessionSecret(secret);
+      }
+    } finally {
+      plaintext = '';
+    }
+    return wasm;
+  })().catch(error => {
+    if (!signal.aborted) readerReady = undefined;
+    throw error;
+  });
+}
+
+function closeConsolidationPool() {
+  if (!consolidationPool) return;
+  consolidationPool.controller.abort();
+  for (const worker of consolidationPool.workers) worker.terminate();
+  consolidationPool = undefined;
+}
+
+async function openConsolidationPool(group: string, budget: number): Promise<boolean> {
+  if (consolidationPool) throw new NitoCryptoError('ORCHARD_BUSY', 'Orchard consolidation is in progress.');
+  if (budget < MAX_ORCHARD_THREADS || (proverReady && !runningThreads) ||
+      (requestedThreads === budget && (retryThreads !== undefined || (proverReady && runningThreads < budget)))) return false;
+  const lifetime = proverLifetime.signal;
+  const wasmModule = await compiledModule;
+  const threadedModule = await loadProverModule(lifetime);
+  lifetime.throwIfAborted();
+  if (consolidationPool) throw new NitoCryptoError('ORCHARD_BUSY', 'Orchard consolidation is in progress.');
+  if (!wasmModule || !threadedModule || activeDefaultProofs) return false;
+  compiledProverModule = threadedModule;
+  // Release the idle full-size prover before allocating two independent eight-thread heaps.
+  prover?.terminate();
+  prover = undefined;
+  proverReady = undefined;
+  const pool = { group, workers: [] as Worker[], controller: new AbortController() };
+  consolidationPool = pool;
+  const signal = AbortSignal.any([lifetime, pool.controller.signal]);
+  try {
+    await Promise.all(Array.from({ length: 2 }, async () => {
+      const worker = new OrchardProverWorker({ name: 'nito-orchard-consolidation' });
+      pool.workers.push(worker);
+      await warmWorker(worker, wasmModule, threadedModule, MAX_ORCHARD_THREADS / 2, signal);
+    }));
+    signal.throwIfAborted();
+    return true;
+  } catch {
+    if (consolidationPool === pool) closeConsolidationPool();
+    lifetime.throwIfAborted();
+    return false;
+  }
+}
+
+function clearOrchard() {
+  closeConsolidationPool();
+  proverLifetime.abort();
+  requestedThreads = 0;
+  runningThreads = 0;
+  retryThreads = undefined;
+  prover?.terminate();
+  prover = undefined;
+  proverReady = undefined;
+  readerReady = undefined;
+  scanPool = undefined;
+  orchardCore = undefined;
+  proverLifetime = new AbortController();
 }
 
 function clearSession(): void {
+  clearOrchard();
   if (!activeSession) return;
   destroySecretVault(activeSession.secretVault);
   if ('email' in activeSession) activeSession.email = '';
@@ -285,7 +549,7 @@ function cryptoRandomId(): string {
   return crypto.randomUUID();
 }
 
-async function execute(command: CryptoWorkerCommand): Promise<unknown> {
+async function execute(command: CryptoWorkerCommand, onProgress?: (percent: number) => void, limit?: number): Promise<unknown> {
   const crypto = await loadCrypto();
   switch (command.type) {
     case 'health':
@@ -375,68 +639,137 @@ async function execute(command: CryptoWorkerCommand): Promise<unknown> {
         wipeBip39SessionSecret(secret);
       }
     }
-    case 'deriveAddresses': {
+    case 'planOrchardConsolidation': {
+      assertSession(command.sessionId);
+      const { notes, feeRate, recipients } = command;
+      return crypto.invoke('planOrchardConsolidation', { notes, feeRate, recipients });
+    }
+    case 'quoteScannedOrchardNotes': {
+      assertSession(command.sessionId);
+      const { recipients, feeRate, notes, maxRecipientIndex } = command;
+      return crypto.invoke('quoteScannedOrchardNotes', { recipients, feeRate, notes, maxRecipientIndex });
+    }
+    case 'openConsolidationProvers':
+      assertSession(command.sessionId);
+      return openConsolidationPool(command.group, orchardThreadBudget(limit));
+    case 'closeConsolidationProvers':
+      assertSession(command.sessionId);
+      if (command.group === consolidationPool?.group) closeConsolidationPool();
+      return null;
+    case 'prepareNetworkSession': {
+      const session = assertSession(command.sessionId);
+      if (!command.orchardEnabled) clearOrchard();
+      // Scanning and previews need no proving key. Spending and shielding start
+      // the prover on demand, using the thread limit selected at signing time.
+      else if (session.source !== 'single-private-key') await getReader(session);
+      return null;
+    }
+    case 'scanMempoolOrchardNotes': {
+      const reader = await getReader(assertSession(command.sessionId));
+      return reader.invoke('scanMempoolOrchardNotes', command.actions);
+    }
+    case 'scanOrchardBatch': {
+      const lifetime = proverLifetime.signal;
+      const reader = await getReader(assertSession(command.sessionId));
+      const scanModule = await compiledModule;
+      lifetime.throwIfAborted();
+      if (!scanModule) throw new Error('Missing reader module.');
+      scanPool ??= new OrchardScanPool(lifetime);
+      const budget = activeDefaultProofs || consolidationPool ? 1 : orchardThreadBudget(limit);
+      return scanPool.scan(reader, scanModule, command, budget);
+    }
+    case 'getOrchardWitnesses': {
+      const reader = await getReader(assertSession(command.sessionId));
+      return reader.invoke('getOrchardWitnesses', { expectedRoot: command.expectedRoot, positions: command.positions });
+    }
+    case 'deriveAddresses':
+    case 'buildOrchardSpend':
+    case 'deriveOrchardAddress': {
       const session = assertSession(command.sessionId);
       if (session.source === 'single-private-key') {
         throw new NitoCryptoError(
           'NOT_HD_WALLET',
-          'A single private key has no deterministic derivation branches.',
+          'This operation requires an HD wallet.',
         );
       }
+      let spendCore = crypto;
+      if (command.type === 'buildOrchardSpend') {
+        if (command.prover) {
+          const pool = consolidationPool;
+          const target = pool?.workers[command.prover.slot];
+          if (!command.consolidation || !target || !pool || pool.group !== command.prover.group) {
+            throw new NitoCryptoError('ORCHARD_PREPARED_STALE', 'Consolidation prover unavailable.');
+          }
+          return proverRequest(target, { command, vault: session.secretVault, source: session.source }, onProgress, pool.controller.signal);
+        }
+        const budget = orchardThreadBudget(limit);
+        const lifetime = proverLifetime.signal;
+        let dedicated = await getProver(budget);
+        assertSession(command.sessionId);
+        if (!(dedicated instanceof NitoWasmCrypto)) {
+          const job = { command, vault: session.secretVault, source: session.source };
+          let complete = false;
+          try {
+            return await proverRequest(dedicated, job, percent => {
+              if (percent === 100) complete = true;
+              onProgress?.(percent);
+            });
+          } catch (error) {
+            // Restart only an unfinished local proof after a WASM trap. Never
+            // retry a signature, validation error, timeout or broadcast here.
+            if (!(error instanceof OrchardThreadFault) || complete || !retryThreads || !command.consolidation) throw error;
+            lifetime.throwIfAborted();
+            assertSession(command.sessionId);
+            onProgress?.(0);
+            dedicated = await getProver(budget);
+            lifetime.throwIfAborted();
+            assertSession(command.sessionId);
+            if (!(dedicated instanceof NitoWasmCrypto)) return proverRequest(dedicated, job, onProgress);
+          }
+        }
+        spendCore = dedicated;
+      }
+      const derive = (credentials: { mnemonic: string; bip39Passphrase?: string }) => {
+        if (command.type === 'deriveAddresses') {
+          return crypto.invoke<DerivedAddress[]>('deriveAddresses', {
+            ...credentials,
+            requests: command.requests,
+          });
+        }
+        if (command.type === 'buildOrchardSpend') {
+          const { expectedRoot, witnesses, recipients, feeSats, feeRate, consolidation } = command;
+          return spendCore.invoke('buildOrchardSpend', { ...credentials, expectedRoot, witnesses, recipients, feeSats, feeRate, consolidation }, onProgress);
+        }
+        const { rawAddressHex, path } = crypto.invoke<{ rawAddressHex: string; path: string }>(
+          'deriveOrchardAddress',
+          { ...credentials, index: command.index, internal: command.internal },
+        );
+        return { address: encodeOrchardAddress(rawAddressHex, command.network), path, index: command.index };
+      };
       if (session.source === 'bip39-hd') {
         const secret = await decryptBip39SecretVault(session.secretVault);
         try {
-          return crypto.invoke<DerivedAddress[]>('deriveAddresses', {
-            mnemonic: secret.mnemonic,
-            bip39Passphrase: secret.bip39Passphrase,
-            requests: command.requests,
-          });
+          return derive({ mnemonic: secret.mnemonic, bip39Passphrase: secret.bip39Passphrase });
         } finally {
           wipeBip39SessionSecret(secret);
         }
       }
       let mnemonic = await decryptSecretVault(session.secretVault);
       try {
-        return crypto.invoke<DerivedAddress[]>('deriveAddresses', {
-          mnemonic,
-          requests: command.requests,
-        });
+        return derive({ mnemonic });
       } finally {
         mnemonic = '';
       }
     }
     case 'signPsbt': {
       const session = assertSession(command.sessionId);
-      if (session.source === 'bip39-hd') {
-        const secret = await decryptBip39SecretVault(session.secretVault);
-        try {
-          return crypto.invoke('signPsbt', {
-            mnemonic: secret.mnemonic,
-            bip39Passphrase: secret.bip39Passphrase,
-            psbtBase64: command.psbtBase64,
-            signers: command.signers,
-          });
-        } finally {
-          wipeBip39SessionSecret(secret);
-        }
+      if (command.shield) {
+        const dedicated = await getProver(orchardThreadBudget(limit));
+        assertSession(command.sessionId);
+        if (dedicated instanceof NitoWasmCrypto) return signSessionPsbt(dedicated, session.secretVault, session.source, command);
+        return proverRequest(dedicated, { command, vault: session.secretVault, source: session.source });
       }
-      let secret = await decryptSecretVault(session.secretVault);
-      try {
-        if (session.source === 'email-credentials') {
-          return crypto.invoke('signPsbt', {
-            mnemonic: secret,
-            psbtBase64: command.psbtBase64,
-            signers: command.signers,
-          });
-        }
-        return crypto.invoke('signPsbtWithPrivateKey', {
-          privateKey: secret,
-          psbtBase64: command.psbtBase64,
-          signers: command.signers,
-        });
-      } finally {
-        secret = '';
-      }
+      return signSessionPsbt(crypto, session.secretVault, session.source, command);
     }
     case 'revealMnemonic': {
       const session = assertSession(command.sessionId);
@@ -520,9 +853,12 @@ workerScope.addEventListener('message', (event) => {
   const request = event.data as Partial<CryptoWorkerRequest>;
   if (!request || typeof request.id !== 'string' || !request.command) return;
   const command = request.command;
-  void execute(command)
+  const report = command.type === 'buildOrchardSpend' && command.consolidation
+    ? (percent: number) => workerScope.postMessage({ id: request.id!, percent }) : undefined;
+  void execute(command, report, request.proofThreads)
     .then((result) => {
-      workerScope.postMessage({ id: request.id!, ok: true, result });
+      const proofThreads = command.type !== 'scanOrchardBatch' && request.proofThreads && (consolidationPool ? MAX_ORCHARD_THREADS : runningThreads);
+      workerScope.postMessage({ id: request.id!, ok: true, result, ...(proofThreads && { proofThreads }) });
       wipeResultSecrets(result);
     })
     .catch((error: unknown) => {

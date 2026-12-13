@@ -8,6 +8,7 @@ export function positionInfoTip(
   popup: Pick<Rect, 'width' | 'height'>,
   viewport: Rect,
   centered: boolean,
+  alignEnd = false,
 ) {
   const margin = INFO_TIP_MARGIN;
   const maxWidth = Math.max(0, viewport.width - 2 * margin);
@@ -32,7 +33,9 @@ export function positionInfoTip(
   );
   const roomAbove = Math.max(0, above - viewport.top - margin);
   const useAbove = height > roomBelow && roomAbove > roomBelow;
-  const idealLeft = anchor.left + (anchor.width - width) / 2;
+  const idealLeft = alignEnd
+    ? anchor.left + anchor.width - width
+    : anchor.left + (anchor.width - width) / 2;
 
   return {
     left: Math.max(leftEdge, Math.min(idealLeft, leftEdge + maxWidth - width)),

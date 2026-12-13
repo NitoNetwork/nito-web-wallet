@@ -20,6 +20,7 @@ import {
   type SyntheticEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -41,6 +42,7 @@ import {
 } from '@/src/domain/wallet-policy';
 import { useI18n, useResetOnLanguageChange } from '@/src/i18n';
 import { translateWalletError } from '@/src/i18nError';
+import type { NitoNetwork } from '@/src/network/nitoNetworks';
 import { watchBackgroundSession } from '@/src/security/backgroundSessionLock';
 import { createSeedBackupWordIndexes } from '@/src/services/seedBackup';
 import {
@@ -60,9 +62,11 @@ import {
 } from '@/src/security/sessionPolicy';
 import { PhysicalDiceEntropySession } from '@/src/ui/diceEntropy';
 import { useAutoDismiss } from '@/src/ui/useAutoDismiss';
+import { createOrchardWallet } from '@/src/wallet/orchardWallet';
 import type { HdAddressDeriver } from '@/src/wallet/transparentScan';
 import type { TransparentPsbtSigner } from '@/src/wallet/transparentSend';
 import type { MnemonicReveal } from './wallet-dashboard';
+import { WalletSyncFrame } from './wallet-sync-frame';
 
 const WalletDashboard = lazy(() =>
   import('./wallet-dashboard').then((module) => ({
@@ -76,6 +80,8 @@ const BIP39_PASSPHRASE_FIELD = 'bip39Passphrase';
 const BIP39_PASSPHRASE_CONFIRMATION_FIELD = 'bip39PassphraseConfirmation';
 const INPUT_CLASS =
   'mt-2 min-h-12 w-full rounded-2xl border border-sky-200/[0.12] bg-[#050d1a] px-4 py-3 text-sm text-slate-100 outline-none transition-all duration-200 placeholder:text-slate-600 hover:border-sky-200/20 hover:bg-[#07111f] focus:border-sky-300/55 focus:ring-4 focus:ring-sky-300/10';
+const DASHBOARD_STAGE_CLASS =
+  'wallet-dashboard-stage mx-auto w-full max-w-[1500px] px-4 py-5 sm:px-6 sm:py-8 lg:px-8';
 const SOURCE_ICONS: Record<WalletSourceKind, typeof Fingerprint> = {
   'bip39-hd': Fingerprint,
   'single-private-key': KeyRound,
@@ -151,7 +157,15 @@ function SecretInput({
   );
 }
 
-export function WalletAccessWorkspace() {
+export function WalletAccessWorkspace({
+  chain,
+  onNetworkSwitchBusyChange,
+  onSessionReset,
+}: {
+  chain: NitoNetwork;
+  onNetworkSwitchBusyChange: (busy: boolean) => void;
+  onSessionReset: () => void;
+}) {
   const { t } = useI18n();
   const [source, setSource] = useState<WalletSourceKind>('email-credentials');
   const [bip39Mode, setBip39Mode] = useState<'create' | 'import'>('import');
@@ -179,12 +193,22 @@ export function WalletAccessWorkspace() {
   const [pendingCreation, setPendingCreation] = useState<PendingCreation>();
   const [sensitiveRevealActive, setSensitiveRevealActive] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [openingWallet, setOpeningWallet] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [diceEnabled, setDiceEnabled] = useState(false);
   const [diceCount, setDiceCount] = useState(0);
   const [diceSession] = useState(() => new PhysicalDiceEntropySession());
-  const clientRef = useRef(new CryptoWorkerClient());
+  const [cryptoWorker] = useState(() => new CryptoWorkerClient());
+  const prepareNetworkSession = useCallback((sessionId: string, orchardEnabled: boolean) =>
+    cryptoWorker.request({ type: 'prepareNetworkSession', sessionId, orchardEnabled }), [cryptoWorker]);
+  const orchardSessionId = activeWallet?.hd ? activeWallet.sessionId : undefined;
+  const orchard = useMemo(
+    () => orchardSessionId
+      ? createOrchardWallet(cryptoWorker, orchardSessionId, chain)
+      : undefined,
+    [cryptoWorker, orchardSessionId, chain],
+  );
   const sessionRef = useRef<WalletSessionSummary | undefined>(undefined);
   const creationFormRef = useRef<HTMLFormElement>(null);
   const importMnemonicFormRef = useRef<HTMLFormElement>(null);
@@ -270,22 +294,23 @@ export function WalletAccessWorkspace() {
 
   const deriveAddresses = useCallback<HdAddressDeriver>(
     (sessionId, requests) =>
-      clientRef.current.request({
+      cryptoWorker.request({
         type: 'deriveAddresses',
         sessionId,
         requests,
       }),
-    [],
+    [cryptoWorker],
   );
   const signPsbt = useCallback<TransparentPsbtSigner>(
-    (sessionId, psbtBase64, signers) =>
-      clientRef.current.request({
+    (sessionId, psbtBase64, signers, shield) =>
+      cryptoWorker.request({
         type: 'signPsbt',
         sessionId,
         psbtBase64,
         signers,
+        shield,
       }),
-    [],
+    [cryptoWorker],
   );
   const revealMnemonic = useCallback<MnemonicReveal>(async (password) => {
     const session = sessionRef.current;
@@ -294,29 +319,33 @@ export function WalletAccessWorkspace() {
         code: 'SESSION_LOCKED',
       });
     }
-    return clientRef.current.request({
+    return cryptoWorker.request({
       type: 'revealMnemonic',
       sessionId: session.sessionId,
       ...(password === undefined ? {} : { password }),
     });
-  }, []);
+  }, [cryptoWorker]);
 
   const destroySession = useCallback(
     (message?: string) => {
       sessionRef.current = undefined;
       setSessionActive(false);
+      onSessionReset();
       setActiveWallet(undefined);
       setPendingCreation(undefined);
       setSensitiveRevealActive(false);
       setNotice(message ?? t('notice.sessionDestroyed'));
       // Terminate synchronously instead of waiting for a round trip: leaving the
       // wallet must destroy the Worker even if WASM or the event loop is stuck.
-      clientRef.current.dispose();
+      orchard?.dispose();
+      cryptoWorker.dispose();
     },
-    [t],
+    [cryptoWorker, onSessionReset, orchard, t],
   );
 
   useAutoDismiss(notice, setNotice);
+
+  useEffect(() => () => orchard?.dispose(), [orchard]);
 
   useEffect(() => {
     storeBrowserLockPreferences(lockPreferences);
@@ -326,9 +355,9 @@ export function WalletAccessWorkspace() {
     () => () => {
       diceSession.clear();
       sessionRef.current = undefined;
-      clientRef.current.dispose();
+      cryptoWorker.dispose();
     },
-    [diceSession],
+    [cryptoWorker, diceSession],
   );
 
   useEffect(() => {
@@ -420,6 +449,21 @@ export function WalletAccessWorkspace() {
     setNotice(undefined);
   };
 
+  async function openWallet(request: Promise<WalletSessionSummary>, clearFields: () => void) {
+    setOpeningWallet(true);
+    onNetworkSwitchBusyChange(true);
+    setError(undefined);
+    try {
+      clearFields();
+      activate(await request);
+    } catch (caught) {
+      setError(translateWalletError(caught, t, 'local'));
+    } finally {
+      setOpeningWallet(false);
+      onNetworkSwitchBusyChange(false);
+    }
+  }
+
   async function createMnemonic(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -452,7 +496,7 @@ export function WalletAccessWorkspace() {
       const diceEntropyBase64 = diceEnabled
         ? diceSession.entropyDigestBase64()
         : undefined;
-      const creationRequest = clientRef.current.request({
+      const creationRequest = cryptoWorker.request({
         type: 'createMnemonic',
         wordCount,
         bip39Passphrase,
@@ -497,7 +541,7 @@ export function WalletAccessWorkspace() {
     setBusy(true);
     setError(undefined);
     try {
-      const result = await clientRef.current.request({
+      const result = await cryptoWorker.request({
         type: 'verifyMnemonicBackup',
         sessionId: current.summary.sessionId,
         answers: current.wordIndexes.map((wordIndex, index) => ({
@@ -533,27 +577,15 @@ export function WalletAccessWorkspace() {
       form,
       BIP39_PASSPHRASE_FIELD,
     );
-    let bip39Passphrase = normalizeBip39Passphrase(passphraseField.value);
-    setBusy(true);
-    setError(undefined);
-    try {
-      const importRequest = clientRef.current.request({
-        type: 'importMnemonic',
-        mnemonic: field.value,
-        bip39Passphrase,
-      });
+    const importRequest = cryptoWorker.request({
+      type: 'importMnemonic',
+      mnemonic: field.value,
+      bip39Passphrase: normalizeBip39Passphrase(passphraseField.value),
+    });
+    await openWallet(importRequest, () => {
       field.value = '';
-      bip39Passphrase = '';
       clearBip39PassphraseFields();
-      activate(await importRequest);
-    } catch (caught) {
-      setError(translateWalletError(caught, t, 'local'));
-    } finally {
-      field.value = '';
-      bip39Passphrase = '';
-      clearBip39PassphraseFields();
-      setBusy(false);
-    }
+    });
   }
 
   async function importPrivateKey(event: SyntheticEvent<HTMLFormElement>) {
@@ -562,21 +594,10 @@ export function WalletAccessWorkspace() {
       event.currentTarget,
       'privateKey',
     );
-    setBusy(true);
-    setError(undefined);
-    try {
-      activate(
-        await clientRef.current.request({
-          type: 'importPrivateKey',
-          privateKey: field.value,
-        }),
-      );
-    } catch (caught) {
-      setError(translateWalletError(caught, t, 'local'));
-    } finally {
+    await openWallet(cryptoWorker.request({ type: 'importPrivateKey', privateKey: field.value }), () => {
       field.value = '';
-      setBusy(false);
-    }
+      setPrivateKeyVisible(false);
+    });
   }
 
   async function importEmailCredentials(
@@ -586,22 +607,11 @@ export function WalletAccessWorkspace() {
     const form = event.currentTarget;
     const email = formField<HTMLInputElement>(form, EMAIL_FIELD);
     const password = formField<HTMLInputElement>(form, PASSWORD_FIELD);
-    setBusy(true);
-    setError(undefined);
-    try {
-      activate(
-        await clientRef.current.request({
-          type: 'importEmailCredentials',
-          email: email.value,
-          password: password.value,
-        }),
-      );
-    } catch (caught) {
-      setError(translateWalletError(caught, t, 'local'));
-    } finally {
-      clearEmailCredentialFields();
-      setBusy(false);
-    }
+    await openWallet(cryptoWorker.request({
+      type: 'importEmailCredentials',
+      email: email.value,
+      password: password.value,
+    }), clearEmailCredentialFields);
   }
 
   function addDieResult(value: number) {
@@ -614,31 +624,33 @@ export function WalletAccessWorkspace() {
     }
   }
 
+  const preparing = (
+    <WalletSyncFrame chain={chain} title={t('scan.title')}>
+      <output className="mt-7 block text-xs text-slate-400">{t('network.initializing')}</output>
+    </WalletSyncFrame>
+  );
+  if (openingWallet) {
+    return <section className={DASHBOARD_STAGE_CLASS}>{preparing}</section>;
+  }
   if (activeWallet && sessionActive) {
     return (
-      <section className="wallet-dashboard-stage mx-auto w-full max-w-[1500px] px-4 py-5 sm:px-6 sm:py-8 lg:px-8">
-        <Suspense
-          fallback={
-            <div className="flex min-h-[calc(100dvh-8rem)] items-center justify-center">
-              <LoaderCircle
-                className="size-8 animate-spin text-sky-300"
-                aria-hidden="true"
-              />
-              <span className="sr-only">{t('scan.title')}</span>
-            </div>
-          }
-        >
+      <section className={DASHBOARD_STAGE_CLASS}>
+        <Suspense fallback={preparing}>
           <WalletDashboard
-            summary={activeWallet}
-            autoLockMinutes={autoLockMinutes}
-            backgroundLockSeconds={backgroundLockSeconds}
-            deriveAddresses={deriveAddresses}
-            signPsbt={signPsbt}
-            revealMnemonic={revealMnemonic}
-            onAutoLockMinutesChange={setAutoLockMinutes}
-            onBackgroundLockSecondsChange={setBackgroundLockSeconds}
-            onSensitiveRevealChange={setSensitiveRevealActive}
-            onLock={destroySession}
+              chain={chain}
+              summary={activeWallet}
+              orchard={orchard}
+              prepareNetworkSession={prepareNetworkSession}
+              autoLockMinutes={autoLockMinutes}
+              backgroundLockSeconds={backgroundLockSeconds}
+              deriveAddresses={deriveAddresses}
+              signPsbt={signPsbt}
+              revealMnemonic={revealMnemonic}
+              onAutoLockMinutesChange={setAutoLockMinutes}
+              onBackgroundLockSecondsChange={setBackgroundLockSeconds}
+              onSensitiveRevealChange={setSensitiveRevealActive}
+              onNetworkSwitchBusyChange={onNetworkSwitchBusyChange}
+              onLock={destroySession}
           />
         </Suspense>
       </section>

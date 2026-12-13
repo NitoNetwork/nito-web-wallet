@@ -70,8 +70,8 @@ describe('wallet languages', () => {
       'translateCatalogMessage(language, key, variables)',
     );
     expect(dashboard).toContain('const translatorRef = useRef(t);');
-    expect(dashboard).toContain('}, [deriveAddresses, summary]);');
-    expect(dashboard).not.toContain('}, [deriveAddresses, summary, t]);');
+    expect(dashboard).toContain('}, [chain, deriveAddresses, orchard, summary]);');
+    expect(dashboard).not.toContain('}, [chain, deriveAddresses, orchard, summary, t]);');
   });
 
   it('contains the same complete key and placeholder set in every language', () => {
@@ -86,6 +86,15 @@ describe('wallet languages', () => {
         expect(placeholders(translation), `${language}:${key}`).toEqual(
           placeholders(MESSAGES.en[key as keyof typeof MESSAGES.en]),
         );
+      }
+    }
+  });
+
+  it('localizes the testnet faucet link and its help in every language', () => {
+    for (const { code } of WALLET_LANGUAGES) {
+      if (code === 'en') continue;
+      for (const key of ['home.faucet', 'home.faucetInfoLabel', 'home.faucetInfo'] as const) {
+        expect(MESSAGES[code][key], `${code}:${key}`).not.toBe(MESSAGES.en[key]);
       }
     }
   });

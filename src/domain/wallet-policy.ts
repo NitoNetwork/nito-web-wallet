@@ -1,3 +1,5 @@
+import type { NitoNetwork } from '../network/nitoNetworks';
+
 export const WALLET_SOURCE_KINDS = [
   'bip39-hd',
   'single-private-key',
@@ -108,6 +110,17 @@ export const LEGACY_ACCOUNT_ONE_TEMPLATES: readonly HdAccountTemplate[] =
     preferred: false,
     recoveryOnly: true,
   }));
+
+export function hdAccountForNetwork(
+  template: HdAccountTemplate,
+  network: NitoNetwork,
+): HdAccountTemplate {
+  if (network === 'mainnet' || template.recoveryOnly) return template;
+  return {
+    ...template,
+    accountPath: template.accountPath.replace("/0'/", "/1'/"),
+  };
+}
 
 export const DEFAULT_HD_GAP_LIMIT = 20;
 export const LEGACY_ACCOUNT_ONE_MAX_ALLOCATED_INDEX = 9_999;

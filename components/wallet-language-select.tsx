@@ -46,6 +46,7 @@ export function WalletLanguageSelect({ id }: WalletLanguageSelectProps) {
         return (
           <button
             key={code}
+            lang={code}
             type="button"
             role="menuitemradio"
             aria-checked={selected}
@@ -88,7 +89,7 @@ export function WalletLanguageSelect({ id }: WalletLanguageSelectProps) {
           {activeLanguage.label}
         </span>
         <ChevronDown
-          className={`size-3 text-slate-500 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+          className={`size-3 text-slate-500 transition-transform duration-200 max-[399px]:hidden ${open ? 'rotate-180' : ''}`}
           aria-hidden="true"
         />
       </button>

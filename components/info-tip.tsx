@@ -15,12 +15,13 @@ import { INFO_TIP_MARGIN, positionInfoTip } from '@/src/ui/infoTipPosition';
 type InfoTipProps = {
   children: ReactNode;
   label: string;
+  align?: 'center' | 'end';
 };
 
 const PHONE_LAYOUT =
   '(max-width: 767px), (pointer: coarse) and (orientation: landscape) and (max-height: 500px)';
 
-export function InfoTip({ children, label }: InfoTipProps) {
+export function InfoTip({ children, label, align = 'center' }: InfoTipProps) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLSpanElement>(null);
@@ -59,7 +60,13 @@ export function InfoTip({ children, label }: InfoTipProps) {
         width: popup.getBoundingClientRect().width,
         height: popup.scrollHeight + popup.offsetHeight - popup.clientHeight,
       };
-      const position = positionInfoTip(anchor, size, viewport, phone.matches);
+      const position = positionInfoTip(
+        anchor,
+        size,
+        viewport,
+        phone.matches,
+        align === 'end',
+      );
       popup.style.maxHeight = `${position.maxHeight}px`;
       popup.style.left = `${position.left}px`;
       popup.style.top = `${position.top}px`;
@@ -101,7 +108,7 @@ export function InfoTip({ children, label }: InfoTipProps) {
       document.removeEventListener('focusin', dismissOutside);
       document.removeEventListener('keydown', dismissOnEscape);
     };
-  }, [open]);
+  }, [open, align]);
 
   return (
     <>
@@ -122,7 +129,7 @@ export function InfoTip({ children, label }: InfoTipProps) {
             id={id}
             ref={popupRef}
             role="tooltip"
-            className="fixed z-50 w-72 p-3 text-xs text-slate-300 transition-opacity motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-150 overflow-y-auto rounded-2xl border border-sky-200/15 bg-[#07111f] text-left font-medium leading-5 shadow-xl"
+            className="fixed z-50 w-80 p-4 text-sm text-slate-200 overflow-y-auto rounded-2xl border border-sky-200/15 bg-[#07111f] text-left font-medium leading-5 shadow-xl"
           >
             {children}
           </span>,

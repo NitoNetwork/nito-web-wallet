@@ -1,6 +1,7 @@
 import encodeQR from 'qr';
 
 import { scriptPubKeyForNitoAddress } from '../network/electrum';
+import type { NitoNetwork } from '../network/nitoNetworks';
 
 const QR_BORDER_MODULES = 4;
 
@@ -27,10 +28,7 @@ const matrixToPath = (matrix: readonly (readonly boolean[])[]) => {
   return commands.join('');
 };
 
-export const createAddressQr = (address: string): AddressQr => {
-  const payload = address.trim();
-  scriptPubKeyForNitoAddress(payload);
-
+const encodeAddressQr = (payload: string): AddressQr => {
   const matrix = encodeQR(payload, 'raw', {
     border: QR_BORDER_MODULES,
     ecc: 'quartile',
@@ -43,3 +41,13 @@ export const createAddressQr = (address: string): AddressQr => {
     size: matrix.length,
   };
 };
+
+export const createAddressQr = (address: string, network?: NitoNetwork): AddressQr => {
+  const payload = address.trim();
+  scriptPubKeyForNitoAddress(payload, network);
+  return encodeAddressQr(payload);
+};
+
+// Orchard receivers come directly from the local wallet derivation worker.
+export const createOrchardAddressQr = (address: string): AddressQr =>
+  encodeAddressQr(address);

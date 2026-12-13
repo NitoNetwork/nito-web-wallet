@@ -1,10 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { instantiateNitoWasmCrypto } from '../crypto/wasmAbi';
 import type {
+  DerivedAddress,
   SingleKeyAddress,
   WalletSessionSummary,
 } from '../crypto/workerProtocol';
-import type { ElectrumConnectionState } from '../network/electrum';
+import {
+  addressToElectrumScripthash,
+  encodeWalletAddressForNetwork,
+  NitoElectrumClient,
+  type ElectrumConnectionState,
+} from '../network/electrum';
+import { NITO_NETWORKS } from '../network/nitoNetworks';
+import type { HdAddressDeriver } from '../wallet/transparentScan';
 import {
   WalletNetworkController,
   type WalletElectrumPort,
@@ -54,9 +66,12 @@ class FakeElectrumClient implements WalletElectrumPort {
   readonly currentServerUrl = SERVER_URL;
   balanceCalls = 0;
   historyCalls = 0;
+  utxoCalls = 0;
+  addressSubscriptionCalls = 0;
   failReads = false;
   broadcasts: string[] = [];
   pendingAddress: string | undefined;
+  spentAddress: string | undefined;
   pendingConfirmations = 0;
   pendingTxid = FUNDING_TXID;
   pendingValueSats = 25_000;
@@ -101,11 +116,12 @@ class FakeElectrumClient implements WalletElectrumPort {
     address: string,
     listener: (status: string | null, address: string) => void,
   ) {
+    this.addressSubscriptionCalls += 1;
     const listeners = this.addressListeners.get(address) ?? new Set();
     listeners.add(listener);
     this.addressListeners.set(address, listeners);
     return {
-      status: null,
+      status: this.addressStatus(address),
       unsubscribe: () => listeners.delete(listener),
     };
   }
@@ -132,11 +148,14 @@ class FakeElectrumClient implements WalletElectrumPort {
   async getAddressHistory(address: string) {
     this.historyCalls += 1;
     if (this.failReads) throw new Error('synthetic read failure');
+    if (address === this.spentAddress) {
+      return [{ txid: TXID, height: 100, address }];
+    }
     if (address === this.pendingAddress) {
       return [
         {
           txid: this.pendingTxid,
-          height: this.pendingConfirmations > 0 ? 124 : 0,
+          height: this.pendingConfirmations > 0 ? this.blockHeight - this.pendingConfirmations + 1 : 0,
           address,
         },
       ];
@@ -145,6 +164,7 @@ class FakeElectrumClient implements WalletElectrumPort {
   }
 
   async getAddressUtxos(address: string) {
+    this.utxoCalls += 1;
     if (this.failReads) throw new Error('synthetic read failure');
     if (address === this.pendingAddress) {
       return [
@@ -152,7 +172,7 @@ class FakeElectrumClient implements WalletElectrumPort {
           txid: this.pendingTxid,
           vout: 0,
           valueSats: this.pendingValueSats,
-          height: this.pendingConfirmations > 0 ? 124 : 0,
+          height: this.pendingConfirmations > 0 ? this.blockHeight - this.pendingConfirmations + 1 : 0,
           confirmations: this.pendingConfirmations,
           address,
         },
@@ -197,9 +217,23 @@ class FakeElectrumClient implements WalletElectrumPort {
     this.pendingValueSats = valueSats;
   }
 
+  private addressStatus(address: string) {
+    if (address === this.pendingAddress) return this.pendingTxid;
+    if (address === this.spentAddress) return TXID;
+    return null;
+  }
+
   notifyAddress(address: string) {
     for (const listener of this.addressListeners.get(address) ?? []) {
-      listener(this.pendingTxid, address);
+      listener(this.addressStatus(address), address);
+    }
+  }
+
+  restoreConnection() {
+    this.connected = true;
+    for (const address of this.addressListeners.keys()) this.notifyAddress(address);
+    for (const listener of this.connectionListeners) {
+      listener({ connected: true, serverUrl: SERVER_URL, reconnected: true });
     }
   }
 }
@@ -221,7 +255,11 @@ describe('WalletNetworkController stateless session', () => {
     const client = new FakeElectrumClient();
     const controller = new WalletNetworkController(() => client);
     const states: string[] = [];
-    controller.subscribe((state) => states.push(state.status));
+    const progress: number[] = [];
+    controller.subscribe((state) => {
+      states.push(state.status);
+      if (state.syncPercent !== undefined) progress.push(state.syncPercent);
+    });
 
     const state = await controller.start({ wallet: SESSION });
 
@@ -229,9 +267,13 @@ describe('WalletNetworkController stateless session', () => {
     expect(state.status).toBe('ready');
     expect(state.record?.status).toBe('fresh');
     expect(state.record?.snapshot.addresses).toHaveLength(3);
+    expect(client.addressSubscriptionCalls).toBe(3);
+    expect(progress).toEqual([...progress].sort((a, b) => a - b));
+    expect(progress.some((percent) => percent > 0 && percent < 99)).toBe(true);
+    expect(progress.at(-1)).toBe(99);
     expect(state.record?.snapshot.history).toEqual([]);
-    expect(client.balanceCalls).toBe(3);
-    expect(client.historyCalls).toBe(3);
+    expect(client.balanceCalls).toBe(0);
+    expect(client.historyCalls).toBe(0);
     controller.close();
   });
 
@@ -248,8 +290,9 @@ describe('WalletNetworkController stateless session', () => {
 
     await controller.refresh();
     const refreshedSnapshot = controller.getState().record?.snapshot;
-    expect(client.balanceCalls).toBe(6);
-    expect(client.historyCalls).toBe(6);
+    expect(client.balanceCalls).toBe(3);
+    expect(client.historyCalls).toBe(3);
+    expect(client.addressSubscriptionCalls).toBe(3);
     expect(refreshedSnapshot).not.toBe(firstSnapshot);
     expect(backgroundScanRecords).toContain(true);
 
@@ -258,8 +301,9 @@ describe('WalletNetworkController stateless session', () => {
     );
     const postBroadcastSnapshot = controller.getState().record?.snapshot;
     expect(client.broadcasts).toEqual([TXID]);
-    expect(client.balanceCalls).toBe(9);
-    expect(client.historyCalls).toBe(9);
+    expect(client.balanceCalls).toBe(6);
+    expect(client.historyCalls).toBe(6);
+    expect(client.addressSubscriptionCalls).toBe(3);
     expect(controller.getState().status).toBe('ready');
     expect(controller.getState().record?.status).toBe('fresh');
     expect(postBroadcastSnapshot).not.toBe(refreshedSnapshot);
@@ -435,8 +479,8 @@ describe('WalletNetworkController stateless session', () => {
 
     await controller.refreshKnownAddresses([ADDRESSES[2]!.address]);
 
-    expect(client.balanceCalls).toBe(4);
-    expect(client.historyCalls).toBe(4);
+    expect(client.balanceCalls).toBe(1);
+    expect(client.historyCalls).toBe(1);
     await expect(
       controller.refreshKnownAddresses(['unknown-address']),
     ).rejects.toThrow(/known wallet address/u);
@@ -455,8 +499,8 @@ describe('WalletNetworkController stateless session', () => {
 
     expect(controller.getState().record?.snapshot.balanceSats).toBe(25_000);
     expect(controller.getState().record?.snapshot.unconfirmedSats).toBe(25_000);
-    expect(client.balanceCalls).toBe(4);
-    expect(client.historyCalls).toBe(4);
+    expect(client.balanceCalls).toBe(1);
+    expect(client.historyCalls).toBe(1);
     controller.close();
   });
 
@@ -468,8 +512,8 @@ describe('WalletNetworkController stateless session', () => {
     client.advanceBlock(124);
     await controller.waitForIdle();
 
-    expect(client.balanceCalls).toBe(3);
-    expect(client.historyCalls).toBe(3);
+    expect(client.balanceCalls).toBe(0);
+    expect(client.historyCalls).toBe(0);
     expect(controller.getState().status).toBe('ready');
     expect(controller.getState().blockHeight).toBe(124);
     controller.close();
@@ -486,8 +530,8 @@ describe('WalletNetworkController stateless session', () => {
     client.advanceBlock(124);
     await controller.waitForIdle();
 
-    expect(client.balanceCalls).toBe(4);
-    expect(client.historyCalls).toBe(4);
+    expect(client.balanceCalls).toBe(2);
+    expect(client.historyCalls).toBe(2);
     expect(controller.getState().record?.snapshot.confirmedSats).toBe(25_000);
     expect(controller.getState().record?.snapshot.unconfirmedSats).toBe(0);
     expect(controller.getState().status).toBe('ready');
@@ -496,12 +540,62 @@ describe('WalletNetworkController stateless session', () => {
 
   it('never converts a failed first scan into a zero-balance wallet', async () => {
     const client = new FakeElectrumClient();
+    client.trackPending(ADDRESSES[2]!.address);
     client.failReads = true;
     const controller = new WalletNetworkController(() => client);
 
     await expect(controller.start({ wallet: SESSION })).rejects.toThrow();
     expect(controller.getState().status).toBe('error');
     expect(controller.getState().record).toBeUndefined();
+    controller.close();
+  });
+
+  it('never treats a rejected subscription as evidence of an empty address', async () => {
+    const client = new FakeElectrumClient();
+    const failedSubscription = vi.spyOn(client, 'subscribeAddressStatus')
+      .mockRejectedValue(new Error('subscription failed'));
+    const controller = new WalletNetworkController(() => client);
+
+    await expect(controller.start({ wallet: SESSION })).rejects.toThrow();
+    expect(controller.getState().status).toBe('error');
+    expect(controller.getState().record).toBeUndefined();
+
+    failedSubscription.mockRestore();
+    client.trackPending(ADDRESSES[0]!.address);
+    const recovered = await controller.refresh();
+    expect(recovered.record?.snapshot.balanceSats).toBe(25_000);
+    controller.close();
+  });
+
+  it('detects a payment received while disconnected when subscriptions are restored', async () => {
+    const client = new FakeElectrumClient();
+    const controller = new WalletNetworkController(() => client);
+    await controller.start({ wallet: SESSION });
+    client.loseConnection();
+    client.trackPending(ADDRESSES[1]!.address);
+    client.restoreConnection();
+    await controller.waitForIdle();
+
+    expect(controller.getState().record?.status).toBe('fresh');
+    expect(controller.getState().record?.snapshot.balanceSats).toBe(25_000);
+    expect(client.historyCalls).toBe(1);
+    expect(client.balanceCalls).toBe(1);
+    expect(client.addressSubscriptionCalls).toBe(6);
+    controller.close();
+  });
+
+  it('reconciles both formerly funded and formerly empty addresses after a reorg', async () => {
+    const client = new FakeElectrumClient();
+    client.trackPending(ADDRESSES[0]!.address, 1);
+    const controller = new WalletNetworkController(() => client);
+    await controller.start({ wallet: SESSION });
+    client.trackPending(ADDRESSES[2]!.address, 1, REPLACEMENT_TXID, 10_000);
+    client.advanceBlock(122);
+    await controller.waitForIdle();
+
+    const snapshot = controller.getState().record?.snapshot;
+    expect(snapshot?.balanceSats).toBe(10_000);
+    expect(snapshot?.history.map(entry => entry.txid)).toEqual([REPLACEMENT_TXID]);
     controller.close();
   });
 
@@ -516,6 +610,466 @@ describe('WalletNetworkController stateless session', () => {
     await expect(controller.broadcastTransaction('00', TXID)).rejects.toThrow(
       'fresh connected',
     );
+    controller.close();
+  });
+});
+
+describe('Testnet HD subscription discovery', () => {
+  const wallet: WalletSessionSummary = {
+    sessionId: 'testnet-session',
+    source: 'bip39-hd',
+    hd: true,
+    primaryAddresses: [],
+  };
+  let deriveAddresses: HdAddressDeriver;
+  let deriveMainnet: HdAddressDeriver;
+
+  async function recoverTaprootRange(client: FakeElectrumClient, toIndex: number, fromIndex = 40) {
+    const controller = new WalletNetworkController(() => client, 2, 'testnet');
+    await controller.start({ wallet, deriveAddresses });
+    const { record } = await controller.recoverRanges([{
+      account: 0, accountKey: 'taproot', branch: 'external', fromIndex, toIndex,
+    }]);
+    return { controller, record };
+  }
+
+  beforeAll(async () => {
+    const wasm = await instantiateNitoWasmCrypto(
+      await readFile(resolve('public/wasm/nito_wallet_crypto_web.wasm')),
+      target => target.fill(0x5a),
+    );
+    const mnemonic =
+      'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+    deriveMainnet = async (_sessionId, requests) =>
+      wasm.invoke<DerivedAddress[]>('deriveAddresses', { mnemonic, requests });
+    deriveAddresses = async (sessionId, requests) =>
+      (await deriveMainnet(sessionId, requests)).map(entry => ({
+        ...entry,
+        address: encodeWalletAddressForNetwork(entry.address, entry.scriptHex, 'testnet'),
+      }));
+  });
+
+  describe('negotiated HD subscriptions', () => {
+    const many = 'blockchain.nito.scripthash.subscribe_many';
+    const single = 'blockchain.scripthash.subscribe';
+    const clients: NitoElectrumClient[] = [];
+
+    afterEach(() => {
+      for (const client of clients.splice(0)) client.disconnect();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    function session() {
+      const client = new NitoElectrumClient(undefined, { network: 'testnet' });
+      clients.push(client);
+      const groups: string[][] = [];
+      const individual: string[] = [];
+      const sockets: Socket[] = [];
+      const peer = {
+        enabled: true,
+        peak: 0,
+        group: (hashes: string[]): unknown => hashes.map(scripthash => ({ scripthash, status: null })),
+      };
+      let active = 0;
+      class Socket {
+        onopen?: () => void;
+        onmessage?: (event: { data: string }) => void;
+        onclose?: () => void;
+        constructor() { sockets.push(this); queueMicrotask(() => this.onopen?.()); }
+        emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
+        close() { this.onclose?.(); }
+        send(raw: string) {
+          const { method, params, id } = JSON.parse(raw) as { method: string; params: unknown[]; id: number };
+          if (method === many) {
+            const hashes = params[0] as string[];
+            groups.push(hashes);
+            peer.peak = Math.max(peer.peak, ++active);
+            queueMicrotask(() => {
+              const result = peer.group(hashes);
+              active--;
+              this.emit(result instanceof Error
+                ? { id, error: { code: 'code' in result ? result.code : -32601, message: result.message } }
+                : { id, result });
+            });
+            return;
+          }
+          if (method === single) individual.push(params[0] as string);
+          const result = {
+            'server.version': ['ElectrumX', '1.4'],
+            'server.features': {
+              genesis_hash: NITO_NETWORKS.testnet.genesisHash,
+              ...(peer.enabled && { nito_scripthash_subscribe_many: 20, nito_orchard_compact_v3: true }),
+            },
+            'blockchain.headers.subscribe': { height: 123 },
+            [single]: null,
+          }[method];
+          queueMicrotask(() => this.emit({ id, result }));
+        }
+      }
+      vi.stubGlobal('WebSocket', Socket);
+      return { client, sockets, groups, individual, peer };
+    }
+
+    function pendingPayment(client: NitoElectrumClient, address: string) {
+      vi.spyOn(client, 'getAddressHistory').mockResolvedValue([{ address, txid: TXID, height: 0 }]);
+      vi.spyOn(client, 'getAddressUtxos').mockResolvedValue([{
+        address, txid: TXID, vout: 0, height: 0, confirmations: 0, valueSats: 25_000,
+      }]);
+      return vi.spyOn(client, 'getAddressBalance').mockResolvedValue({
+        confirmedSats: 0, unconfirmedSats: 25_000, totalSats: 25_000,
+      });
+    }
+
+    it('opens 160 empty addresses in 8 bounded calls and restores per socket capabilities', async () => {
+      const { client, groups, individual, sockets, peer } = session();
+      const controller = new WalletNetworkController(() => client, undefined, 'testnet');
+      const { record } = await controller.start({ wallet, deriveAddresses });
+      expect(record?.snapshot.addresses).toHaveLength(160);
+      expect(groups.map(group => group.length)).toEqual(Array(8).fill(20));
+      expect(new Set(groups.flat()).size).toBe(160);
+      expect(peer.peak).toBe(2);
+      expect(individual).toHaveLength(0);
+      expect(client.orchardCompactV3).toBe(true);
+      expect(client.getRequestMetrics().totalRequests).toBe(11);
+      sockets[0]!.close();
+      expect(client.orchardCompactV3).toBe(false);
+      expect(client.groupedSubscriptions).toBe(false);
+      peer.enabled = false;
+      await client.connect();
+      await controller.waitForIdle();
+      expect(client.orchardCompactV3).toBe(false);
+      expect(groups).toHaveLength(8);
+      expect(individual).toHaveLength(160);
+      expect(controller.getState().status).toBe('ready');
+      controller.close();
+    });
+
+    it('restores on a fresh socket while both old batches are waiting to retry', async () => {
+      const { client, sockets, groups, peer } = session();
+      const entries = await deriveAddresses(wallet.sessionId, Array.from({ length: 40 }, (_, index) => ({
+        path: `m/86'/1'/0'/0/${index}`, scriptType: 'p2tr',
+      })));
+      vi.useFakeTimers();
+      await client.connect();
+      const active = vi.fn();
+      const subscriptions = await Promise.all(entries.map(a => client.subscribeAddressStatus(a.address, active)));
+      const normalReply = peer.group;
+      peer.group = () => Object.assign(new Error('temporary error'), { code: 1 });
+      const stale = vi.fn();
+      const attempts = Promise.allSettled(entries.map(a => client.subscribeAddressStatus(a.address, stale)));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(groups.map(group => group.length)).toEqual([20, 20, 20, 20]);
+      expect(peer.peak).toBe(2);
+      sockets[0]!.close();
+      peer.group = normalReply;
+      const reconnect = client.connect();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(active).toHaveBeenCalledTimes(40);
+      await reconnect;
+      await vi.advanceTimersByTimeAsync(200);
+      expect((await attempts).every(result => result.status === 'rejected')).toBe(true);
+      expect(stale).not.toHaveBeenCalled();
+      expect(groups).toHaveLength(6);
+      expect(sockets).toHaveLength(2);
+      expect(client.connected).toBe(true);
+      subscriptions.forEach(sub => sub.unsubscribe());
+    });
+
+    it('can restore the same watches after a failed restore handshake', async () => {
+      const { client, sockets, groups, peer } = session();
+      const entries = await deriveAddresses(wallet.sessionId, [0, 1].map(index => ({
+        path: `m/86'/1'/0'/0/${index}`, scriptType: 'p2tr',
+      })));
+      const listener = vi.fn();
+      await client.connect();
+      const subscriptions = await Promise.all(entries.map(a => client.subscribeAddressStatus(a.address, listener)));
+      const normalReply = peer.group;
+      peer.group = () => Object.assign(new Error('restore failed'), { code: 1 });
+      sockets[0]!.close();
+      await expect(client.connect()).rejects.toThrow('restore failed');
+      expect(client.groupedSubscriptions).toBe(false);
+      expect(listener).not.toHaveBeenCalled();
+      peer.group = normalReply;
+      await client.connect();
+      expect(groups).toHaveLength(3);
+      expect(listener).toHaveBeenCalledTimes(2);
+      subscriptions.forEach(sub => sub.unsubscribe());
+    });
+
+    it('replays grouped subscriptions on reconnect and falls back when the method is missing', async () => {
+      const { client, groups, individual, sockets, peer } = session();
+      const entries = await deriveAddresses(wallet.sessionId, [0, 1].map(index => ({
+        path: `m/86'/1'/0'/0/${index}`, scriptType: 'p2tr',
+      })));
+      const listener = vi.fn();
+      await client.connect();
+      const subscriptions = await Promise.all(entries.map(a => client.subscribeAddressStatus(a.address, listener)));
+      expect(groups).toHaveLength(1);
+      peer.group = () => new Error('method not found');
+      sockets[0]!.close();
+      await client.connect();
+      expect(groups).toHaveLength(2);
+      expect(individual).toEqual(groups[0]);
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(client.groupedSubscriptions).toBe(false);
+      subscriptions.forEach(sub => sub.unsubscribe());
+    });
+
+    it('retries individually once on a missing method and remembers this until reconnect', async () => {
+      const { client, groups, individual, peer } = session();
+      peer.group = () => new Error('method not found');
+      const controller = new WalletNetworkController(() => client, undefined, 'testnet');
+      const { record } = await controller.start({ wallet, deriveAddresses });
+      expect(record?.snapshot.addresses).toHaveLength(160);
+      expect(groups.length).toBeGreaterThan(0);
+      expect(groups.length).toBeLessThanOrEqual(2);
+      expect(individual).toHaveLength(160);
+      expect(new Set(individual).size).toBe(160);
+      expect(client.groupedSubscriptions).toBe(false);
+      controller.close();
+    });
+
+    it('keeps individual watches alive outside discovery after a grouped recovery', async () => {
+      const { client, groups, sockets } = session();
+      const controller = new WalletNetworkController(() => client, undefined, 'testnet');
+      await controller.start({ wallet, deriveAddresses });
+      const { record } = await controller.recoverRanges([{
+        account: 0, accountKey: 'taproot', branch: 'external', fromIndex: 40, toIndex: 59,
+      }]);
+      // Recovery includes both the current and legacy Testnet derivation paths.
+      expect(groups.map(group => group.length)).toEqual(Array(10).fill(20));
+      expect(new Set(groups.flat()).size).toBe(200);
+      const recovered = record!.snapshot.addresses.find(a => a.ownerKind === 'hd' && a.index === 40)!;
+      const { address } = recovered;
+      const hash = addressToElectrumScripthash(address, 'testnet');
+      const balance = pendingPayment(client, address);
+      sockets[0]!.emit({ method: single, params: [hash, TXID] });
+      await controller.waitForIdle();
+      expect(balance.mock.calls).toEqual([[address]]);
+      expect(controller.getState().record?.snapshot.unconfirmedSats).toBe(25_000);
+      controller.close();
+    });
+
+    it('keeps an incoming payment notified before its empty group response', async () => {
+      const { client, sockets, peer } = session();
+      const [entry] = await deriveAddresses(wallet.sessionId, [{ path: "m/86'/1'/0'/0/1", scriptType: 'p2tr' }]);
+      const hash = addressToElectrumScripthash(entry!.address, 'testnet');
+      const group = peer.group;
+      peer.group = hashes => {
+        if (hashes.includes(hash)) sockets[0]!.emit({ method: single, params: [hash, TXID] });
+        return group(hashes);
+      };
+      pendingPayment(client, entry!.address);
+      const controller = new WalletNetworkController(() => client, 2, 'testnet');
+      const { record } = await controller.start({ wallet, deriveAddresses });
+      expect(record?.snapshot.unconfirmedSats).toBe(25_000);
+      controller.close();
+    });
+
+    it.each(['missing', 'reordered', 'duplicate', 'invalid'])('rejects %s group rows as a whole', async mode => {
+      const { client, peer, individual } = session();
+      peer.group = hashes => {
+        const rows = hashes.map(scripthash => ({ scripthash, status: null }));
+        if (mode === 'missing') return rows.slice(1);
+        if (mode === 'reordered') return rows.reverse();
+        if (mode === 'duplicate') return rows.fill(rows[0]!);
+        return rows.map(row => ({ ...row, status: '' }));
+      };
+      const controller = new WalletNetworkController(() => client, 2, 'testnet');
+      await expect(controller.start({ wallet, deriveAddresses })).rejects.toThrow('NETWORK_SYNC_FAILED');
+      const result = controller.getState();
+      expect(result.status).toBe('error');
+      expect(result.record).toBeUndefined();
+      expect(individual).toHaveLength(0);
+      controller.close();
+    });
+  });
+
+  it('subscribes once to all 160 unused addresses without separate history, balance or UTXO queries', async () => {
+    const client = new FakeElectrumClient();
+    const controller = new WalletNetworkController(() => client, undefined, 'testnet');
+    const { record } = await controller.start({ wallet, deriveAddresses });
+
+    expect(record?.snapshot.coverage).toHaveLength(8);
+    expect(record?.snapshot.addresses).toHaveLength(160);
+    expect(client.addressSubscriptionCalls).toBe(160);
+    expect(client.historyCalls).toBe(0);
+    expect(client.balanceCalls).toBe(0);
+    expect(client.utxoCalls).toBe(0);
+    controller.close();
+  });
+
+  it.each([['mainnet', 320], ['testnet', 160]] as const)(
+    'extends the %s receive gap with four calls on the first payment',
+    async (network, openingCount) => {
+      const client = new FakeElectrumClient();
+      const controller = new WalletNetworkController(() => client, undefined, network);
+      const { record } = await controller.start({ wallet, deriveAddresses: network === 'mainnet' ? deriveMainnet : deriveAddresses });
+      expect(client.addressSubscriptionCalls).toBe(openingCount);
+      const first = record!.snapshot.addresses.find(a => a.ownerKind === 'hd' &&
+        a.scriptType === 'p2tr' && a.branch === 'external' && a.index === 0)!;
+      client.trackPending(first.address);
+      client.notifyAddress(first.address);
+      await controller.waitForIdle();
+      const snapshot = controller.getState().record?.snapshot;
+      expect(snapshot?.unconfirmedSats).toBe(25_000);
+      expect(snapshot?.addresses).toHaveLength(openingCount + 1);
+      expect(snapshot?.coverage).toContainEqual(expect.objectContaining({
+        accountKey: 'taproot', branch: 'external', highestScannedIndex: 20, lastUsedIndex: 0, trailingUnused: 20,
+      }));
+      expect([client.historyCalls, client.balanceCalls, client.utxoCalls, client.addressSubscriptionCalls - openingCount])
+        .toEqual([1, 1, 1, 1]);
+      controller.close();
+    },
+  );
+
+  it('extends the gap past a spent address and discovers later funds', async () => {
+    const client = new FakeElectrumClient();
+    const [spent, funded] = await deriveAddresses(wallet.sessionId, [
+      { path: "m/86'/1'/0'/0/19", scriptType: 'p2tr' },
+      { path: "m/86'/1'/0'/0/39", scriptType: 'p2tr' },
+    ]);
+    client.spentAddress = spent!.address;
+    client.trackPending(funded!.address);
+    const controller = new WalletNetworkController(() => client, undefined, 'testnet');
+    const { record } = await controller.start({ wallet, deriveAddresses });
+
+    expect(record?.snapshot.balanceSats).toBe(25_000);
+    expect(record?.snapshot.history).toContainEqual(
+      expect.objectContaining({ address: spent!.address, txid: TXID }),
+    );
+    expect(record?.snapshot.coverage).toContainEqual(expect.objectContaining({
+      accountKey: 'taproot', branch: 'external', highestScannedIndex: 59, trailingUnused: 20,
+    }));
+    expect(client.addressSubscriptionCalls).toBe(200);
+    expect(client.historyCalls).toBe(2);
+    expect(client.balanceCalls).toBe(2);
+    controller.close();
+  });
+
+  it('retains a notification that arrives before the initial empty subscription reply', async () => {
+    const client = new FakeElectrumClient();
+    const [receiving] = await deriveAddresses(wallet.sessionId, [
+      { path: "m/86'/1'/0'/0/1", scriptType: 'p2tr' },
+    ]);
+    const subscribe = client.subscribeAddressStatus.bind(client);
+    vi.spyOn(client, 'subscribeAddressStatus').mockImplementation(async (address, listener) => {
+      const initial = await subscribe(address, listener);
+      if (address === receiving!.address && initial.status === null) {
+        client.trackPending(address);
+        client.notifyAddress(address);
+      }
+      return initial;
+    });
+    const controller = new WalletNetworkController(() => client, 2, 'testnet');
+    const { record } = await controller.start({ wallet, deriveAddresses });
+
+    expect(record?.snapshot.balanceSats).toBe(25_000);
+    expect(record?.snapshot.coverage).toContainEqual(expect.objectContaining({
+      accountKey: 'taproot', branch: 'external', highestScannedIndex: 3, trailingUnused: 2,
+    }));
+    controller.close();
+  });
+
+  it('tracks the first payment to an explicitly recovered address beyond the normal gap', async () => {
+    const client = new FakeElectrumClient();
+    const { controller, record } = await recoverTaprootRange(client, 40);
+    const [deep] = await deriveAddresses(wallet.sessionId, [
+      { path: "m/86'/1'/0'/0/40", scriptType: 'p2tr' },
+    ]);
+    const address = deep!.address;
+    expect(record?.snapshot.addresses).toContainEqual(
+      expect.objectContaining({ address, used: false }),
+    );
+
+    client.trackPending(address);
+    client.notifyAddress(address);
+    await controller.waitForIdle();
+    const received = controller.getState().record?.snapshot;
+    expect(received?.unconfirmedSats).toBe(25_000);
+    expect(received?.confirmedSats).toBe(0);
+    expect(received?.history).toContainEqual({ txid: FUNDING_TXID, address, height: 0 });
+    expect(client.historyCalls).toBe(1);
+    expect(client.balanceCalls).toBe(1);
+
+    client.pendingConfirmations = 1;
+    client.advanceBlock(124);
+    await controller.waitForIdle();
+    const confirmed = controller.getState().record?.snapshot;
+    expect(confirmed?.confirmedSats).toBe(25_000);
+    expect(confirmed?.unconfirmedSats).toBe(0);
+    expect(confirmed?.history).toContainEqual({ txid: FUNDING_TXID, address, height: 124 });
+    expect(client.historyCalls).toBe(2);
+    expect(client.balanceCalls).toBe(2);
+    controller.close();
+  });
+
+  it('extends the gap through an already recovered and funded address without reading or counting it twice', async () => {
+    const client = new FakeElectrumClient();
+    const { controller } = await recoverTaprootRange(client, 3, 3);
+    const [gap, recovered] = await deriveAddresses(wallet.sessionId, [1, 3].map(index => ({
+      path: `m/86'/1'/0'/0/${index}`, scriptType: 'p2tr',
+    })));
+    client.trackPending(recovered!.address);
+    client.notifyAddress(recovered!.address);
+    await controller.waitForIdle();
+    const reads = vi.spyOn(client, 'getAddressHistory');
+    client.spentAddress = gap!.address;
+    client.notifyAddress(gap!.address);
+    await controller.waitForIdle();
+    const snapshot = controller.getState().record?.snapshot;
+    expect(reads.mock.calls).toEqual([[gap!.address]]);
+    expect(snapshot?.balanceSats).toBe(25_000);
+    expect(snapshot?.coverage).toContainEqual(expect.objectContaining({
+      mode: 'gap', accountKey: 'taproot', branch: 'external', highestScannedIndex: 5, lastUsedIndex: 3,
+    }));
+    controller.close();
+  });
+
+  it('refreshes a recovered address when its notification is queued with gap discovery', async () => {
+    const client = new FakeElectrumClient();
+    const { controller } = await recoverTaprootRange(client, 41);
+    const [gap, funded, empty] = await deriveAddresses(wallet.sessionId, [1, 40, 41].map(index => ({
+      path: `m/86'/1'/0'/0/${index}`, scriptType: 'p2tr',
+    })));
+    client.spentAddress = gap!.address;
+    client.trackPending(funded!.address);
+    const getHistory = client.getAddressHistory.bind(client);
+    const historyReads = vi.spyOn(client, 'getAddressHistory').mockImplementationOnce((address) => {
+      client.notifyAddress(funded!.address);
+      client.notifyAddress(gap!.address);
+      return getHistory(address);
+    });
+    const { record } = await controller.refreshKnownAddresses([gap!.address]);
+
+    expect(record?.snapshot.history).toContainEqual({ txid: FUNDING_TXID, address: funded!.address, height: 0 });
+    expect(record?.snapshot.unconfirmedSats).toBe(25_000);
+    expect(record?.snapshot.coverage).toContainEqual(expect.objectContaining({
+      mode: 'gap', accountKey: 'taproot', branch: 'external', highestScannedIndex: 3, trailingUnused: 2,
+    }));
+    expect(historyReads).not.toHaveBeenCalledWith(empty!.address);
+    controller.close();
+  });
+
+  it('retries the first recovered payment after a read failure without a second notification', async () => {
+    const client = new FakeElectrumClient();
+    const { controller } = await recoverTaprootRange(client, 41);
+    const [funded, empty] = await deriveAddresses(wallet.sessionId, [40, 41].map(index => ({
+      path: `m/86'/1'/0'/0/${index}`, scriptType: 'p2tr',
+    })));
+    client.trackPending(funded!.address);
+    client.failReads = true;
+    client.notifyAddress(funded!.address);
+    await controller.waitForIdle();
+    expect(controller.getState().record?.status).toBe('stale');
+
+    client.failReads = false;
+    const historyReads = vi.spyOn(client, 'getAddressHistory');
+    const { record } = await controller.refresh();
+    expect(record?.status).toBe('fresh');
+    expect(record?.snapshot.unconfirmedSats).toBe(25_000);
+    expect(historyReads).not.toHaveBeenCalledWith(empty!.address);
     controller.close();
   });
 });

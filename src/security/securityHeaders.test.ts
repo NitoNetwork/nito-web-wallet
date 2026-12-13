@@ -11,7 +11,7 @@ import {
 } from './httpHeaders';
 
 describe('wallet security headers', () => {
-  it('keeps scripts and workers local and permits only the two audited WSS origins', async () => {
+  it('keeps scripts and workers local and permits only the audited WSS origins', async () => {
     const headers = await readFile(
       resolve(process.cwd(), 'public', '_headers'),
       'utf8',
@@ -20,12 +20,12 @@ describe('wallet security headers', () => {
     expect(headers).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(headers).toContain("worker-src 'self'");
     expect(headers).toContain(
-      "connect-src 'self' wss://electrum1.nito.network:50005 wss://electrum1.nitopool.online:50005",
+      "connect-src 'self' wss://electrum1.nito.network:50005 wss://electrum1.nitopool.online:50005 wss://electrum.testnet.nito.network:51005",
     );
     expect(headers).not.toContain("'unsafe-eval'");
     expect(headers).not.toContain('https://*');
     expect(headers).not.toContain('wss://*');
-    expect(headers.match(/wss:\/\//gu)).toHaveLength(2);
+    expect(headers.match(/wss:\/\//gu)).toHaveLength(3);
   });
 
   it('blocks framing and MIME confusion and prevents stable-name WASM caching', async () => {

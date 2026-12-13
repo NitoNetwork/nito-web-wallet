@@ -10,7 +10,7 @@ describe('dirty synchronization queue', () => {
       queue.request(
         {
           silent: true,
-          onlyAddresses: ['address-a'],
+          refreshAddresses: ['address-a'],
         },
         true,
         requestSync,
@@ -21,11 +21,11 @@ describe('dirty synchronization queue', () => {
     expect(requestSync).toHaveBeenCalledOnce();
   });
 
-  it('merges dirty events without narrowing a required full rescan', () => {
+  it('retains explicit addresses alongside a required full rescan', () => {
     const queue = new DirtySyncQueue();
     const requestSync = vi.fn();
     queue.request(
-      { silent: true, onlyAddresses: ['address-a'] },
+      { silent: true, refreshAddresses: ['address-a'] },
       true,
       requestSync,
     );
@@ -34,7 +34,7 @@ describe('dirty synchronization queue', () => {
     expect(requestSync).toHaveBeenCalledWith({
       silent: true,
       rescanGap: true,
-      onlyAddresses: undefined,
+      refreshAddresses: ['address-a'],
     });
   });
 });

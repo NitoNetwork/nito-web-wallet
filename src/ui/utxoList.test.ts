@@ -59,7 +59,7 @@ describe('UTXO list', () => {
     expect(
       [...navigation.matchAll(/key: '([^']+)'/gu)].map((match) => match[1]),
     ).toEqual(['home', 'receive', 'send', 'utxos', 'settings']);
-    expect(navigation).toContain("label: t('nav.utxos')");
+    expect(navigation).toContain("label: t(showOrchard ? 'nav.utxos' : 'nav.transparentUtxos')");
   });
 
   it('sorts pending first, then dates newest first, with stable outpoint ties', () => {
@@ -117,7 +117,7 @@ describe('UTXO list', () => {
     );
     expect(html.match(/<li /g)).toHaveLength(5);
     expect(html).toContain('Immature reward');
-    expect(html).toContain('blocks until maturity');
+    expect(html).toContain('Blocks until maturity:');
     expect(html).toContain('UTXO pages');
     expect(html).toContain('https://mempool-explorer.nito.network/tx/');
     expect(html).toContain('<time dateTime=');

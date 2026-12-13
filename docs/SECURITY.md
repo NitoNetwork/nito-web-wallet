@@ -28,14 +28,16 @@ The dashboard is unavailable until the initial Electrum scan completes. HD disco
 
 Electrum read failures, inconsistent balance and UTXO data, reorganization signals, and disconnections prevent a stale snapshot from being used for spending. Address subscriptions update known addresses, and new block notifications refresh pending transactions and immature coinbase outputs. A normal block does not trigger a complete HD discovery scan.
 
+Orchard is available for HD wallets on Testnet. The Worker reconstructs the commitment root and decrypts notes from public compact blocks locally. The Electrum index supplies the compact history and chain data. When available, its mempool feed also supplies compact actions. The wallet identifies pending notes and spent nullifiers locally and keeps these results in session memory. A pending receipt becomes spendable after confirmation.
+
+Bech32x receiving addresses and their QR codes stay hidden until the user confirms the notice. This confirmation is scoped to one visit to Testnet and resets when the wallet locks, closes, reloads, or switches networks.
+
 ## Transaction safety
 
-Preview, signing, and broadcast are separate user actions. Input ownership, derivation paths, scripts, amounts, and the final transaction ID are verified before the in-memory wallet state is updated.
+The wallet displays a payment preview before broadcast. The crypto worker verifies input ownership, derivation paths, scripts, and amounts. For Orchard, the worker prepares the proof and signature before the user confirms broadcast.
 
 RBF cancellation signs a competing transaction using the same inputs and a higher fee. It remains an attempt until one transaction confirms. The wallet tracks both candidates and reports whether the replacement or the original transaction won.
 
 ## Out-of-scope threats
 
 A malicious browser extension, same-origin script injection, compromised browser, operating system, or device can capture input or memory during an unlocked session. Use a dedicated trusted browser profile and keep recovery material offline.
-
-Private Orchard/Bech32x transactions are not exposed without a linked and tested native implementation.

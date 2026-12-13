@@ -6,10 +6,12 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { NitoWasmCrypto, instantiateNitoWasmCrypto } from '../crypto/wasmAbi';
 import type { SingleKeyAddress } from '../crypto/workerProtocol';
 import { deriveHdPath } from '../domain/wallet-policy';
+import { encodeWalletAddressForNetwork } from '../network/electrum';
 import type {
   ElectrumBalance,
   ElectrumHistoryEntry,
 } from '../network/electrum';
+import { HdAddressManager } from './addressManager';
 import {
   HD_SCAN_TEMPLATES,
   refreshTransparentWalletSnapshot,
@@ -87,6 +89,108 @@ describe('transparent wallet scan', () => {
     wasm = await instantiateNitoWasmCrypto(bytes, (target) => target.fill(0x5a));
     deriveAddresses = async (_sessionId, requests) =>
       wasm.invoke('deriveAddresses', { mnemonic: MNEMONIC, requests });
+  });
+
+  it('scans only Core Testnet paths automatically and retains manually recovered legacy funds', async () => {
+    const deriveTestnetAddresses: HdAddressDeriver = async (sessionId, requests) =>
+      (await deriveAddresses(sessionId, requests)).map((entry) => ({
+        ...entry,
+        address: encodeWalletAddressForNetwork(entry.address, entry.scriptHex, 'testnet'),
+      }));
+    const corePath = "m/86'/1'/0'/0/0";
+    const oldWebPath = "m/86'/0'/0'/0/0";
+    const [core, legacy] = await deriveTestnetAddresses('test-session', [
+      { path: corePath, scriptType: 'p2tr' },
+      { path: oldWebPath, scriptType: 'p2tr' },
+    ]);
+    const funds = new Map([
+      [core!.address, { txid: 'c0'.repeat(32), valueSats: 100_000 }],
+      [legacy!.address, { txid: '1e'.repeat(32), valueSats: 50_000 }],
+    ]);
+    const options = {
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      network: 'testnet',
+      electrum: createReader(funds),
+      deriveAddresses: vi.fn(deriveTestnetAddresses),
+    } as const;
+    const snapshot = await scanTransparentHdWallet(options);
+    expect(snapshot.network).toBe('testnet');
+    await expect(scanTransparentHdWallet({
+      ...options, network: 'mainnet', previousSnapshot: snapshot,
+    })).rejects.toThrow('previous snapshot');
+    expect(snapshot.spendableSats).toBe(100_000);
+    expect(snapshot.coverage).toHaveLength(8);
+    expect(snapshot.addresses).toHaveLength(161);
+    expect(options.deriveAddresses.mock.calls.map(([, requests]) => requests.length).sort((a, b) => a - b))
+      .toEqual([1, 20, 20, 20, 20, 20, 20, 20, 20]);
+    expect(snapshot.coverage).toContainEqual(
+      expect.objectContaining({
+        accountKey: 'taproot',
+        branch: 'external',
+        highestScannedIndex: 20,
+        trailingUnused: 20,
+      }),
+    );
+    const manager = new HdAddressManager('test-session', deriveTestnetAddresses, 'testnet');
+    const sequence = { account: 0, accountKey: 'taproot', branch: 'external' } as const;
+    await expect(manager.currentOrPrimary(sequence, snapshot.addresses)).resolves.toMatchObject({
+      address: core!.address,
+      path: corePath,
+    });
+    await expect(manager.reserveNew(sequence, snapshot.addresses)).resolves.toMatchObject({
+      path: "m/86'/1'/0'/0/1",
+    });
+    const recovered = await scanTransparentHdRecoveryRanges({
+      ...options,
+      baseSnapshot: snapshot,
+      ranges: [{ ...sequence, fromIndex: 0, toIndex: 0 }],
+    });
+    expect(recovered.spendableSats).toBe(150_000);
+    expect(recovered.addresses).toHaveLength(162);
+    funds.delete(legacy!.address);
+    await expect(scanTransparentHdWallet({
+      ...options,
+      previousSnapshot: recovered,
+      issuedAddresses: await manager.scanRequirements(),
+    })).resolves.toMatchObject({
+      spendableSats: 100_000,
+      addresses: expect.arrayContaining([
+        expect.objectContaining({ path: oldWebPath, utxos: [] }),
+      ]),
+    });
+  });
+
+  it('reads a shared funding transaction once per scan and re-reads it on a later scan', async () => {
+    const [legacy, taproot] = await deriveAddresses('test-session', [
+      { path: "m/44'/0'/0'/0/0", scriptType: 'p2pkh' },
+      { path: "m/86'/0'/0'/0/0", scriptType: 'p2tr' },
+    ]);
+    const txid = 'ad'.repeat(32);
+    const reader = createReader(new Map([
+      [legacy!.address, { txid, valueSats: 20_000, confirmations: 2 }],
+      [taproot!.address, { txid, valueSats: 30_000, confirmations: 2 }],
+    ]));
+    const getTransactionHex = vi.fn((id: string) => reader.getTransactionHex!(id));
+    const electrum = {
+      ...reader,
+      getTransactionHex,
+      async getAddressUtxos(address: string) {
+        const outputs = await reader.getAddressUtxos(address);
+        return outputs.map((output) => ({ ...output, vout: address === taproot!.address ? 1 : 0 }));
+      },
+    };
+    const scan = () => scanTransparentHdWallet({
+      sessionId: 'test-session',
+      sourceKind: 'bip39-hd',
+      electrum,
+      deriveAddresses,
+      gapLimit: 1,
+    });
+    expect((await scan()).confirmedSats).toBe(50_000);
+    expect(getTransactionHex.mock.calls).toEqual([[txid]]);
+    expect((await scan()).confirmedSats).toBe(50_000);
+    expect(getTransactionHex.mock.calls).toEqual([[txid], [txid]]);
   });
 
   it('proves a gap on all 16 account/family/branch sequences', async () => {
@@ -571,6 +675,28 @@ describe('transparent wallet scan', () => {
     expect(new Set(identities).size).toBe(identities.length);
   });
 
+  it('rereads an address when a reorg changes the balance between Electrum replies', async () => {
+    const template = HD_SCAN_TEMPLATES[0]!;
+    const [target] = await deriveAddresses('test-session', [{
+      path: deriveHdPath(template, 'external', 0), scriptType: template.scriptType,
+    }]);
+    const address = target!.address;
+    const reader = createReader(new Map([[address, { txid: '34'.repeat(32), valueSats: 1_000 }]]));
+    const readBalance = reader.getAddressBalance.bind(reader);
+    let reads = 0;
+    reader.getAddressBalance = async candidate => {
+      if (candidate === address && ++reads === 1) {
+        return { confirmedSats: 2_000, unconfirmedSats: 0, totalSats: 2_000 };
+      }
+      return readBalance(candidate);
+    };
+    const snapshot = await scanTransparentHdWallet({
+      sessionId: 'test-session', sourceKind: 'bip39-hd', electrum: reader, deriveAddresses, gapLimit: 1,
+    });
+    expect(reads).toBe(2);
+    expect(snapshot.balanceSats).toBe(1_000);
+  });
+
   it('fails closed on an Electrum balance/listunspent contradiction', async () => {
     const template = HD_SCAN_TEMPLATES[0]!;
     const [target] = await deriveAddresses('test-session', [
@@ -583,15 +709,20 @@ describe('transparent wallet scan', () => {
     );
     reader.getAddressUtxos = async () => [];
 
-    await expect(
-      scanTransparentHdWallet({
+    vi.useFakeTimers();
+    try {
+      const rejected = expect(scanTransparentHdWallet({
         sessionId: 'test-session',
         sourceKind: 'bip39-hd',
         electrum: reader,
         deriveAddresses,
         gapLimit: 1,
-      }),
-    ).rejects.toBeInstanceOf(TransparentSnapshotIntegrityError);
+      })).rejects.toBeInstanceOf(TransparentSnapshotIntegrityError);
+      await vi.runAllTimersAsync();
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('honors cancellation before deriving or contacting the network', async () => {

@@ -1,12 +1,17 @@
+import { MEMPOOL, validRevision } from './orchardMempool';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex as toHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import * as btc from '@scure/btc-signer';
 import { bech32, bech32m } from 'bech32';
 import { UtxoMetadataCache } from './utxoMetadata';
+import { createConcurrencyLimiter } from '../services/concurrency';
 
 import {
   NITO_ELECTRUM_SERVERS,
+  NITO_TESTNET_ELECTRUM_SERVERS,
   type ElectrumServer,
 } from './electrumServers';
+import { NITO_NETWORKS, orchardWalletActive, type NitoNetwork } from './nitoNetworks';
 
 export { NITO_ELECTRUM_SERVERS } from './electrumServers';
 
@@ -15,9 +20,16 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const ELECTRUM_REQUEST_MAX_ATTEMPTS = 3;
 const ELECTRUM_REQUEST_RETRY_DELAY_MS = 100;
 const ELECTRUM_RECONNECT_MAX_DELAY_MS = 10_000;
+const PROOF_IDLE_PING_MS = 180_000;
+const SUBSCRIBE = 'blockchain.scripthash.subscribe';
+const SUBSCRIBE_MANY = 'blockchain.nito.scripthash.subscribe_many';
+const SUBSCRIPTION_BATCH_SIZE = 20;
+const SUBSCRIPTION_BATCH_CONCURRENCY = 2;
 export const DEFAULT_ELECTRUM_MAX_CONCURRENT_REQUESTS = 6;
 export const ELECTRUM_MAX_MESSAGE_CHARACTERS = 8 * 1024 * 1024;
-export const ELECTRUM_MAX_TRANSACTION_HEX_CHARACTERS = 200_000;
+// Even fully discounted bytes contribute one weight unit. The wire encoding uses two hex characters per byte.
+export const MAX_STANDARD_TX_WEIGHT = 400_000;
+export const ELECTRUM_MAX_TRANSACTION_HEX_CHARACTERS = 2 * MAX_STANDARD_TX_WEIGHT;
 export const ELECTRUM_MAX_COLLECTION_ENTRIES = 100_000;
 
 export type ElectrumBalance = {
@@ -72,6 +84,7 @@ export type ElectrumVerboseTransaction = {
 
 type PendingRequest = {
   resolve: (value: unknown) => void;
+  onResponseLength?: (characters: number) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -93,6 +106,7 @@ export type ElectrumRequestMetrics = Readonly<{
 }>;
 
 export type NitoElectrumClientOptions = {
+  network?: NitoNetwork;
   timeoutMs?: number;
   maxConcurrentRequests?: number;
   reconnectDelayMs?: number;
@@ -135,6 +149,10 @@ type JsonRpcResponse = {
 };
 
 type ScripthashStatusListener = (status: string | null) => void;
+type SubscriptionBatch = {
+  hashes: string[];
+  response: Promise<(string | null)[]>;
+};
 type BlockHeightListener = (height: number, previousHeight: number) => void;
 export type ElectrumConnectionState = Readonly<{
   connected: boolean;
@@ -435,46 +453,23 @@ export const isElectrumTransactionNotFoundError = (error: unknown): boolean =>
   error instanceof ElectrumRpcError &&
   /no such mempool|not found|unknown transaction|transaction.*unknown/iu.test(error.message);
 
-const NITO_ADDRESS_NETWORK = {
-  bech32: 'nito',
-  pubKeyHash: 0x00,
-  scriptHash: 0x05,
-  wif: 0x80,
-  bip32: {
-    public: 0x0488b21e,
-    private: 0x0488ade4,
-  },
-};
-
-const toHex = (bytes: Uint8Array) =>
-  Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-
-const concatBytes = (...chunks: Uint8Array[]) => {
-  const output = new Uint8Array(
-    chunks.reduce((total, chunk) => total + chunk.length, 0),
-  );
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    output.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  return output;
-};
-
 const opForWitnessVersion = (version: number) => {
   if (version === 0) return 0x00;
   if (version >= 1 && version <= 16) return 0x50 + version;
   throw new Error(`Unsupported witness version: ${version}`);
 };
 
-export const scriptPubKeyForNitoAddress = (address: string) => {
+export const scriptPubKeyForNitoAddress = (
+  address: string,
+  network: NitoNetwork = 'mainnet',
+) => {
   const normalized = address.trim();
   const lower = normalized.toLowerCase();
+  const addressNetwork = NITO_NETWORKS[network].address;
+  const prefix = `${addressNetwork.bech32}1`;
 
-  if (!lower.startsWith('nito1')) {
-    const decoded = btc.Address(NITO_ADDRESS_NETWORK).decode(normalized);
+  if (!lower.startsWith(prefix)) {
+    const decoded = btc.Address(addressNetwork).decode(normalized);
 
     if (decoded && decoded.type === 'pkh' && 'hash' in decoded) {
       const hash = Uint8Array.from(decoded.hash);
@@ -493,7 +488,8 @@ export const scriptPubKeyForNitoAddress = (address: string) => {
     throw new Error('Unsupported Nito address.');
   }
 
-  if (!lower.startsWith('nito1q') && !lower.startsWith('nito1p')) {
+  const taproot = lower.startsWith(`${prefix}p`);
+  if (!lower.startsWith(`${prefix}q`) && !taproot) {
     throw new Error('Private address unavailable in this public version.');
   }
 
@@ -501,9 +497,9 @@ export const scriptPubKeyForNitoAddress = (address: string) => {
     throw new Error('A mixed-case Bech32 address is invalid.');
   }
 
-  const decoded = lower.startsWith('nito1p') ? bech32m.decode(lower) : bech32.decode(lower);
+  const decoded = taproot ? bech32m.decode(lower) : bech32.decode(lower);
 
-  if (decoded.prefix !== 'nito') {
+  if (decoded.prefix !== addressNetwork.bech32) {
     throw new Error(`Unexpected Bech32 prefix: ${decoded.prefix}`);
   }
 
@@ -513,7 +509,7 @@ export const scriptPubKeyForNitoAddress = (address: string) => {
   }
 
   const program = Uint8Array.from(bech32.fromWords(programWords));
-  const expectedVersion = lower.startsWith('nito1p') ? 1 : 0;
+  const expectedVersion = taproot ? 1 : 0;
   const expectedProgramLength = expectedVersion === 1 ? 32 : 20;
   if (version !== expectedVersion || program.length !== expectedProgramLength) {
     throw new Error(
@@ -528,17 +524,36 @@ export const electrumScripthashFromScript = (scriptPubKey: Uint8Array) => {
   return toHex(Uint8Array.from(digest).reverse());
 };
 
-export const addressToElectrumScripthash = (address: string) =>
-  electrumScripthashFromScript(scriptPubKeyForNitoAddress(address));
+export function encodeWalletAddressForNetwork(
+  address: string,
+  scriptHex: string,
+  network: NitoNetwork,
+): string {
+  const descriptor = btc.Address(NITO_NETWORKS.mainnet.address).decode(address);
+  if (!descriptor) throw new Error('Unsupported wallet address.');
+  const encoded = network === 'mainnet' ? address : btc.Address(NITO_NETWORKS[network].address).encode(descriptor);
+  if (toHex(scriptPubKeyForNitoAddress(encoded, network)) !== scriptHex.toLowerCase()) {
+    throw new Error('Address does not match the wallet script.');
+  }
+  return encoded;
+}
+
+export const addressToElectrumScripthash = (address: string, network?: NitoNetwork) =>
+  electrumScripthashFromScript(scriptPubKeyForNitoAddress(address, network));
 
 export class NitoElectrumClient {
+  private readonly network: NitoNetwork | undefined;
   private readonly servers: ElectrumServer[];
   private readonly timeoutMs: number;
   private readonly maxConcurrentRequests: number;
   private readonly reconnectDelayMs: number;
   private currentServerIndex = 0;
   private requestId = 1;
+  private lastRequestAt = 0;
   private socket: WebSocket | null = null;
+  // Only an explicit disconnect ends a generation. Transport failures may
+  // still rotate endpoints and restore subscriptions within the same one.
+  private generation = new AbortController();
   private connectPromise: Promise<void> | null = null;
   private pending = new Map<number, PendingRequest>();
   private requestQueue: QueuedRequest[] = [];
@@ -552,10 +567,81 @@ export class NitoElectrumClient {
     totalQueueWaitMs: 0,
   };
   private scripthashListeners = new Map<string, Set<ScripthashStatusListener>>();
+  private subscriptionLifetime = new AbortController();
+  private subscriptionLimiter = createConcurrencyLimiter(SUBSCRIPTION_BATCH_CONCURRENCY);
+  private subscriptionBatch?: SubscriptionBatch;
+  private manySupported = false;
+  private compactSupported = false;
+  get groupedSubscriptions() { return this.manySupported; }
+  get orchardCompactV3() { return this.compactSupported; }
   private blockHeightListeners = new Set<BlockHeightListener>();
   private connectionStateListeners = new Set<ConnectionStateListener>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  private orchardCursor: string | null | undefined;
+  private orchardSubscription?: Promise<string | null>;
+  private readonly orchardListeners = new Set<(cursor: string | null) => void>();
+
+  private headerHash?: string;
+  get tipHash() { return this.connected ? this.headerHash : undefined; }
+  private tipToken?: symbol;
+  // An opaque identity for a single uninterrupted subscription at one tip.
+  get verifiedTipToken() {
+    return this.connected && this.socket?.readyState === 1 && this.headerHash ? this.tipToken : undefined;
+  }
+
+  // ElectrumX expires idle clients after 600 seconds. Header notifications do
+  // not count as client traffic. Ping only while local proof work is pending.
+  keepAliveWhileProving() {
+    const pingIfIdle = () => {
+      const socket = this.socket;
+      if (!socket || !this.connected || this.connectPromise || this.activeRequests ||
+          Date.now() - this.lastRequestAt < PROOF_IDLE_PING_MS) return;
+      void this.requestRaw('server.ping').catch((error: unknown) => {
+        if (socket === this.socket && !(error instanceof ElectrumRpcError)) {
+          this.markSessionUnhealthy(new ElectrumSessionUnhealthyError(error));
+        }
+      });
+    };
+    pingIfIdle();
+    const timer = setInterval(pingIfIdle, PROOF_IDLE_PING_MS);
+    return () => clearInterval(timer);
+  }
+
+  private setHeaderFingerprint(header: string) {
+    if (header === this.blockHeaderFingerprint) return;
+    this.blockHeaderFingerprint = header;
+    this.headerHash = header.length === 160 ? toHex(sha256(sha256(hexToBytes(header))).reverse()) : undefined;
+  }
+
+  watchOrchardMempool(listener: (cursor: string | null) => void) {
+    this.orchardListeners.add(listener);
+    void this.orchardMempoolRevision().then(cursor => {
+      if (this.orchardListeners.has(listener)) listener(cursor);
+    }, () => {
+      if (this.orchardListeners.has(listener)) listener(null);
+    });
+    return () => { this.orchardListeners.delete(listener); };
+  }
+
+  async orchardMempoolRevision(): Promise<string | null> {
+    const { signal } = this.generation;
+    await this.connect();
+    signal.throwIfAborted();
+    if (this.orchardCursor !== undefined) return this.orchardCursor;
+    const socket = this.socket;
+    return this.orchardSubscription ??= this.requestRaw<unknown>(MEMPOOL + 'subscribe', [])
+      .then(cursor => {
+        if (cursor !== null && !validRevision(cursor)) throw new Error('Invalid Orchard cursor');
+        if (socket !== this.socket) throw new Error('Orchard connection changed');
+        if (this.orchardCursor === undefined) this.orchardCursor = cursor;
+        return this.orchardCursor;
+      }).catch((error: unknown) => {
+        if (socket !== this.socket || !(error instanceof ElectrumRpcError && error.code === -32601)) throw error;
+        return this.orchardCursor = null;
+      }).finally(() => { if (socket === this.socket) this.orchardSubscription = undefined; });
+  }
+
   private reconnectEnabled = false;
   private hasConnectedBefore = false;
   private blockHeaderFingerprint = '';
@@ -567,11 +653,15 @@ export class NitoElectrumClient {
   blockHeight = 0;
 
   constructor(
-    servers = NITO_ELECTRUM_SERVERS,
+    servers?: readonly ElectrumServer[],
     timeoutOrOptions: number | NitoElectrumClientOptions = {},
   ) {
     const options =
       typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+    this.network = options.network;
+    const endpoints = servers ?? (options.network === 'testnet'
+      ? NITO_TESTNET_ELECTRUM_SERVERS
+      : NITO_ELECTRUM_SERVERS);
     const maxConcurrentRequests =
       options.maxConcurrentRequests ?? DEFAULT_ELECTRUM_MAX_CONCURRENT_REQUESTS;
     if (!Number.isInteger(maxConcurrentRequests) || maxConcurrentRequests < 1) {
@@ -585,10 +675,10 @@ export class NitoElectrumClient {
     if (!Number.isFinite(reconnectDelayMs) || reconnectDelayMs < 0) {
       throw new Error('Electrum reconnect delay must be a non-negative number.');
     }
-    if (servers.length === 0) {
+    if (endpoints.length === 0) {
       throw new Error('At least one ElectrumX server is required.');
     }
-    this.servers = [...servers].sort((a, b) => a.priority - b.priority);
+    this.servers = [...endpoints].sort((a, b) => a.priority - b.priority);
     this.timeoutMs = timeoutMs;
     this.maxConcurrentRequests = maxConcurrentRequests;
     this.reconnectDelayMs = reconnectDelayMs;
@@ -627,7 +717,7 @@ export class NitoElectrumClient {
     }
     if (this.connected) return;
 
-    const pendingConnect = this.connectToAvailableServer();
+    const pendingConnect = this.connectToAvailableServer(this.generation.signal);
     this.connectPromise = pendingConnect;
 
     try {
@@ -637,17 +727,19 @@ export class NitoElectrumClient {
     }
   }
 
-  private async connectToAvailableServer() {
+  private async connectToAvailableServer(signal: AbortSignal) {
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt < this.servers.length; attempt += 1) {
       const attemptedServerUrl = this.currentServerUrl;
       try {
-        await this.openSocket(attemptedServerUrl);
+        await this.openSocket(attemptedServerUrl, signal);
+        signal.throwIfAborted();
         const serverVersion = await this.requestRaw<unknown>('server.version', [
           'Nito-Web-Wallet',
           ELECTRUM_PROTOCOL_VERSION,
         ]);
+        signal.throwIfAborted();
         if (
           !Array.isArray(serverVersion) ||
           typeof serverVersion[0] !== 'string' ||
@@ -655,12 +747,34 @@ export class NitoElectrumClient {
         ) {
           throw new Error('ElectrumX returned an invalid server.version response.');
         }
+        if (this.network) {
+          const features = await this.requestRaw<unknown>('server.features', []);
+          signal.throwIfAborted();
+          if (
+            !isRecord(features) ||
+            features.genesis_hash !== NITO_NETWORKS[this.network].genesisHash
+          ) {
+            throw new ElectrumInvalidResponseError('server.features', 'unexpected genesis hash');
+          }
+          this.manySupported = features.nito_scripthash_subscribe_many === SUBSCRIPTION_BATCH_SIZE;
+          this.compactSupported = features.nito_orchard_compact_v3 === true;
+        }
         const header = validateHeader(
           await this.requestRaw<unknown>('blockchain.headers.subscribe', []),
         );
+        signal.throwIfAborted();
         this.blockHeight = header.height;
-        this.blockHeaderFingerprint = header.hex ?? '';
-        await this.restoreScripthashSubscriptions();
+        this.setHeaderFingerprint(header.hex ?? '');
+        this.orchardCursor = undefined;
+        this.orchardSubscription = undefined;
+        await this.restoreScripthashSubscriptions(this.subscriptionLifetime.signal);
+        signal.throwIfAborted();
+        this.tipToken = Symbol();
+        if (this.hasConnectedBefore && this.orchardListeners.size) {
+          void this.orchardMempoolRevision().then(cursor => {
+            this.orchardListeners.forEach(listener => listener(cursor));
+          }, () => this.orchardListeners.forEach(listener => listener(null)));
+        }
         const reconnected = this.hasConnectedBefore;
         this.hasConnectedBefore = true;
         this.reconnectAttempt = 0;
@@ -671,6 +785,8 @@ export class NitoElectrumClient {
         });
         return;
       } catch (caught) {
+        // A new connection may already have opened on this same client.
+        signal.throwIfAborted();
         const failure =
           caught instanceof Error ? caught : new Error('ElectrumX connection failed.');
         lastError = new Error(
@@ -685,6 +801,9 @@ export class NitoElectrumClient {
   }
 
   disconnect(reason: Error = new Error('ElectrumX connection closed.')) {
+    this.generation.abort(reason);
+    this.generation = new AbortController();
+    this.connectPromise = null;
     this.utxoMetadata.clear();
     this.reconnectEnabled = false;
     if (this.reconnectTimer) {
@@ -724,7 +843,7 @@ export class NitoElectrumClient {
     const hasLiveObservers =
       this.connectionStateListeners.size > 0 ||
       this.blockHeightListeners.size > 0 ||
-      this.scripthashListeners.size > 0;
+      this.scripthashListeners.size > 0 || this.orchardListeners.size > 0;
     if (
       !this.reconnectEnabled ||
       !hasLiveObservers ||
@@ -739,9 +858,11 @@ export class NitoElectrumClient {
       this.reconnectDelayMs * 2 ** Math.min(this.reconnectAttempt, 5),
     );
     this.reconnectAttempt += 1;
+    const { signal } = this.generation;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.connect().catch((caught) => {
+        if (signal.aborted) return;
         const error = caught instanceof Error ? caught : new Error(String(caught));
         this.emitConnectionState({
           connected: false,
@@ -766,21 +887,18 @@ export class NitoElectrumClient {
     };
   }
 
-  private async restoreScripthashSubscriptions() {
+  private async restoreScripthashSubscriptions(signal: AbortSignal) {
     const scripthashes = [...this.scripthashListeners.keys()];
-    for (let offset = 0; offset < scripthashes.length; offset += this.maxConcurrentRequests) {
-      const batch = scripthashes.slice(offset, offset + this.maxConcurrentRequests);
+    const windowSize = this.groupedSubscriptions
+      ? SUBSCRIPTION_BATCH_SIZE * SUBSCRIPTION_BATCH_CONCURRENCY
+      : this.maxConcurrentRequests;
+    for (let offset = 0; offset < scripthashes.length; offset += windowSize) {
+      signal.throwIfAborted();
+      const batch = scripthashes.slice(offset, offset + windowSize);
       await Promise.all(
         batch.map(async (scripthash) => {
-          const status = await this.requestRaw<unknown>('blockchain.scripthash.subscribe', [
-            scripthash,
-          ]);
-          if (!isSubscriptionStatus(status)) {
-            throw new ElectrumInvalidResponseError(
-              'blockchain.scripthash.subscribe',
-              'status must be a string or null',
-            );
-          }
+          const status = await this.subscriptionStatus(scripthash, true);
+          signal.throwIfAborted();
           this.scripthashListeners
             .get(scripthash)
             ?.forEach((listener) => listener(status));
@@ -790,6 +908,14 @@ export class NitoElectrumClient {
   }
 
   private rejectOutstandingRequests(reason: Error) {
+    // A replacement socket must restore its own watches without waiting for
+    // old subscription retries, which would themselves wait for connect().
+    this.subscriptionLifetime.abort(reason);
+    this.subscriptionLifetime = new AbortController();
+    this.subscriptionLimiter = createConcurrencyLimiter(SUBSCRIPTION_BATCH_CONCURRENCY);
+    this.subscriptionBatch = undefined;
+    this.manySupported = false;
+    this.compactSupported = false;
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
       request.reject(reason);
@@ -801,16 +927,38 @@ export class NitoElectrumClient {
     }
   }
 
-  async request<T>(method: string, params: unknown[] = []) {
+  async request<T>(method: string, params: unknown[] = [], onResponseLength?: (characters: number) => void) {
+    let { signal } = this.generation;
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= ELECTRUM_REQUEST_MAX_ATTEMPTS; attempt += 1) {
+      signal.throwIfAborted();
       if (!this.connected || this.connectPromise) await this.connect();
+      signal.throwIfAborted();
+      if (attempt === 1 && (method === SUBSCRIBE || method === SUBSCRIBE_MANY)) {
+        signal = this.subscriptionLifetime.signal;
+      }
 
+      // Recheck the active header on every relay attempt, including after reconnects.
+      if (method === 'blockchain.transaction.broadcast' && typeof params[0] === 'string' &&
+          params[0].slice(8, 10) === '00' && (parseInt(params[0].slice(10, 12), 16) & 2) !== 0 &&
+          (!this.network || !this.tipHash || !orchardWalletActive(this.network, this.blockHeight))) {
+        throw Object.assign(new Error('Orchard is not active on the current chain.'), { code: 'ORCHARD_PREPARED_STALE' });
+      }
       try {
-        return await this.requestRaw<T>(method, params);
+        return await this.requestRaw<T>(method, params, onResponseLength);
       } catch (caught) {
+        signal.throwIfAborted();
         lastError = caught;
+        if (caught instanceof ElectrumRpcError) {
+          if (method.startsWith(MEMPOOL)) throw caught;
+          if (method === SUBSCRIBE_MANY && caught.code === -32601) throw caught;
+          if (method === 'blockchain.nito.private.v3.get_compact_range' &&
+              (caught.code === -32601 || caught.code === 1 || caught.code === -32600)) throw caught;
+          // ElectrumX rejects invalid/stale ranges with code 1; aiorpcx uses -32600 for MAX_SEND.
+          if (method === 'blockchain.nito.private.v2.get_compact_range' &&
+              (caught.code === 1 || caught.code === -32600)) throw caught;
+        }
         if (
           method === 'blockchain.transaction.get' &&
           isElectrumTransactionNotFoundError(caught)
@@ -819,8 +967,16 @@ export class NitoElectrumClient {
         }
         if (!this.connected || caught instanceof ElectrumSessionUnhealthyError) throw caught;
         if (attempt < ELECTRUM_REQUEST_MAX_ATTEMPTS) {
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, ELECTRUM_REQUEST_RETRY_DELAY_MS * attempt);
+          await new Promise<void>((resolve, reject) => {
+            const cancel = () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener('abort', cancel);
+              resolve();
+            }, ELECTRUM_REQUEST_RETRY_DELAY_MS * attempt);
+            signal.addEventListener('abort', cancel, { once: true });
           });
         }
       }
@@ -832,7 +988,7 @@ export class NitoElectrumClient {
   }
 
   async getAddressBalance(address: string): Promise<ElectrumBalance> {
-    const scripthash = addressToElectrumScripthash(address);
+    const scripthash = addressToElectrumScripthash(address, this.network);
     const balance = validateBalance(
       await this.request<unknown>('blockchain.scripthash.get_balance', [scripthash]),
     );
@@ -852,7 +1008,7 @@ export class NitoElectrumClient {
   }
 
   async getAddressUtxos(address: string): Promise<ElectrumUtxo[]> {
-    const scripthash = addressToElectrumScripthash(address);
+    const scripthash = addressToElectrumScripthash(address, this.network);
     const utxos = validateUtxos(
       await this.request<unknown>('blockchain.scripthash.listunspent', [scripthash]),
     );
@@ -871,7 +1027,7 @@ export class NitoElectrumClient {
   }
 
   async getAddressHistory(address: string): Promise<ElectrumHistoryEntry[]> {
-    const scripthash = addressToElectrumScripthash(address);
+    const scripthash = addressToElectrumScripthash(address, this.network);
     const history = validateHistory(
       await this.request<unknown>('blockchain.scripthash.get_history', [scripthash]),
     );
@@ -918,11 +1074,68 @@ export class NitoElectrumClient {
     return BigInt(nitoshisPerVbyte);
   }
 
+  private async subscribeOne(scripthash: string, restoring: boolean) {
+    // During the handshake, request() would await the very restore it is completing.
+    const status = restoring
+      ? await this.requestRaw(SUBSCRIBE, [scripthash])
+      : await this.request(SUBSCRIBE, [scripthash]);
+    if (!isSubscriptionStatus(status)) {
+      throw new ElectrumInvalidResponseError(SUBSCRIBE, 'invalid subscription status');
+    }
+    return status;
+  }
+
+  private async subscribeMany(hashes: string[], restoring: boolean) {
+    if (this.groupedSubscriptions && hashes.length > 1) {
+      const socket = this.socket;
+      try {
+        const rows = restoring
+          ? await this.requestRaw(SUBSCRIBE_MANY, [hashes])
+          : await this.request(SUBSCRIBE_MANY, [hashes]);
+        if (!Array.isArray(rows) || rows.length !== hashes.length) {
+          throw new ElectrumInvalidResponseError(SUBSCRIBE_MANY, 'unexpected status count');
+        }
+        return rows.map((row: unknown, index) => {
+          if (!isRecord(row) || row.scripthash !== hashes[index] || !isSubscriptionStatus(row.status)) {
+            throw new ElectrumInvalidResponseError(SUBSCRIBE_MANY, 'invalid or misplaced subscription status');
+          }
+          return row.status;
+        });
+      } catch (error) {
+        if (socket !== this.socket || !(error instanceof ElectrumRpcError && error.code === -32601)) throw error;
+        this.manySupported = false;
+      }
+    }
+    return Promise.all(hashes.map(hash => this.subscribeOne(hash, restoring)));
+  }
+
+  private async subscriptionStatus(hash: string, restoring = false) {
+    if (!this.groupedSubscriptions || (!restoring && this.connectPromise)) {
+      return this.subscribeOne(hash, restoring);
+    }
+    // Listeners are already installed. Collect the current HD derivation burst
+    // until the limiter starts this batch in a microtask, without a timer.
+    if (!this.subscriptionBatch || this.subscriptionBatch.hashes.length === SUBSCRIPTION_BATCH_SIZE) {
+      const socket = this.socket;
+      const hashes: string[] = [];
+      const response = this.subscriptionLimiter.run(async () => {
+        if (this.subscriptionBatch?.hashes === hashes) this.subscriptionBatch = undefined;
+        if (this.socket !== socket) throw new Error('Subscription connection changed');
+        return this.subscribeMany(hashes, restoring);
+      });
+      this.subscriptionBatch = { hashes, response };
+    }
+    const { hashes, response } = this.subscriptionBatch;
+    const existing = hashes.indexOf(hash);
+    const index = existing >= 0 ? existing : hashes.push(hash) - 1;
+    return (await response)[index]!;
+  }
+
   async subscribeAddressStatus(
     address: string,
     listener: (status: string | null, address: string) => void,
   ) {
-    const scripthash = addressToElectrumScripthash(address);
+    const scripthash = addressToElectrumScripthash(address, this.network);
     const wrappedListener: ScripthashStatusListener = (status) => listener(status, address);
     const listeners =
       this.scripthashListeners.get(scripthash) ?? new Set<ScripthashStatusListener>();
@@ -936,15 +1149,7 @@ export class NitoElectrumClient {
     };
 
     try {
-      const status = await this.request<unknown>('blockchain.scripthash.subscribe', [
-        scripthash,
-      ]);
-      if (!isSubscriptionStatus(status)) {
-        throw new ElectrumInvalidResponseError(
-          'blockchain.scripthash.subscribe',
-          'status must be a string or null',
-        );
-      }
+      const status = await this.subscriptionStatus(scripthash);
       return { status, unsubscribe };
     } catch (error) {
       unsubscribe();
@@ -1009,26 +1214,36 @@ export class NitoElectrumClient {
     };
   }
 
-  private openSocket(url: string) {
+  private openSocket(url: string, signal: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(url);
       let opened = false;
       let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
+      const settle = () => {
         settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+      };
+      const cancel = () => {
+        settle();
+        socket.close();
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        settle();
         socket.close();
         reject(new Error(`Timeout ElectrumX: ${url}`));
       }, this.timeoutMs);
+      signal.addEventListener('abort', cancel, { once: true });
 
       socket.onopen = () => {
         if (settled) {
           socket.close();
           return;
         }
-        settled = true;
+        settle();
         opened = true;
-        clearTimeout(timer);
+        this.tipToken = undefined;
         this.socket = socket;
         this.connected = true;
         resolve();
@@ -1036,15 +1251,13 @@ export class NitoElectrumClient {
 
       socket.onerror = () => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
+        settle();
         reject(new Error(`ElectrumX WebSocket error: ${url}`));
       };
 
       socket.onclose = () => {
         if (!opened && !settled) {
-          settled = true;
-          clearTimeout(timer);
+          settle();
           reject(new Error(`ElectrumX WebSocket closed during connection: ${url}`));
           return;
         }
@@ -1069,6 +1282,7 @@ export class NitoElectrumClient {
       };
 
       socket.onmessage = (event) => {
+        if (this.socket !== socket) return;
         try {
           if (typeof event.data !== 'string') {
             throw new ElectrumInvalidResponseError(
@@ -1084,7 +1298,7 @@ export class NitoElectrumClient {
     });
   }
 
-  private requestRaw<T = unknown>(method: string, params: unknown[] = []) {
+  private requestRaw<T = unknown>(method: string, params: unknown[] = [], onResponseLength?: (characters: number) => void) {
     this.requestMetrics = {
       ...this.requestMetrics,
       totalRequests: this.requestMetrics.totalRequests + 1,
@@ -1093,7 +1307,7 @@ export class NitoElectrumClient {
     return new Promise<T>((resolve, reject) => {
       const queued: QueuedRequest = {
         queuedAt: Date.now(),
-        run: () => this.sendRequestRaw<T>(method, params),
+        run: () => this.sendRequestRaw<T>(method, params, onResponseLength),
         resolve: (value) => resolve(value as T),
         reject,
       };
@@ -1154,7 +1368,7 @@ export class NitoElectrumClient {
     };
   }
 
-  private sendRequestRaw<T = unknown>(method: string, params: unknown[] = []) {
+  private sendRequestRaw<T = unknown>(method: string, params: unknown[], onResponseLength?: (characters: number) => void) {
     const socket = this.socket;
     if (!socket || !this.connected) {
       return Promise.reject(new Error('ElectrumX not connected.'));
@@ -1170,12 +1384,14 @@ export class NitoElectrumClient {
 
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
+        onResponseLength,
         reject,
         timer,
       });
 
       try {
         socket.send(JSON.stringify({ jsonrpc: '2.0', method, params, id }));
+        this.lastRequestAt = Date.now();
       } catch (caught) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -1214,6 +1430,16 @@ export class NitoElectrumClient {
       );
     }
 
+    if (message.method === MEMPOOL + 'subscribe') {
+      if (!Array.isArray(message.params) || message.params.length !== 1 ||
+          (message.params[0] !== null && !validRevision(message.params[0]))) {
+        throw new ElectrumInvalidResponseError(MEMPOOL, 'invalid mempool revision');
+      }
+      const cursor: string | null = message.params[0];
+      this.orchardCursor = cursor;
+      this.orchardListeners.forEach(listener => listener(cursor));
+      return;
+    }
     if (message.method === 'blockchain.headers.subscribe') {
       if (!Array.isArray(message.params) || message.params.length < 1) {
         throw new ElectrumInvalidResponseError(
@@ -1225,19 +1451,15 @@ export class NitoElectrumClient {
       const previousHeight = this.blockHeight;
       const previousFingerprint = this.blockHeaderFingerprint;
       const nextHeight = header.height;
-      const nextFingerprint = header.hex ?? previousFingerprint;
+      const nextFingerprint = header.hex ?? '';
       if (nextHeight < previousHeight || (nextHeight === previousHeight && nextFingerprint !== previousFingerprint)) {
         this.utxoMetadata.invalidateBlocks();
       }
       this.blockHeight = nextHeight;
-      this.blockHeaderFingerprint = nextFingerprint;
-
-      if (
-        nextHeight !== previousHeight ||
-        (nextHeight === previousHeight &&
-          previousFingerprint !== '' &&
-          nextFingerprint !== previousFingerprint)
-      ) {
+      this.setHeaderFingerprint(nextFingerprint);
+      if (nextHeight !== previousHeight ||
+          (nextFingerprint !== previousFingerprint && (previousFingerprint !== '' || this.headerHash))) {
+        if (this.tipToken) this.tipToken = Symbol();
         this.blockHeightListeners.forEach((listener) =>
           listener(nextHeight, previousHeight),
         );
@@ -1245,12 +1467,12 @@ export class NitoElectrumClient {
       return;
     }
 
-    if (message.method === 'blockchain.scripthash.subscribe') {
+    if (message.method === SUBSCRIBE) {
       const [scripthash, status] = Array.isArray(message.params) ? message.params : [];
 
       if (!isTxid(scripthash) || !isSubscriptionStatus(status)) {
         throw new ElectrumInvalidResponseError(
-          'blockchain.scripthash.subscribe',
+          SUBSCRIBE,
           'notification must contain a 64-character scripthash and status',
         );
       }
@@ -1287,6 +1509,11 @@ export class NitoElectrumClient {
       return;
     }
 
-    request.resolve(message.result);
+    try {
+      request.onResponseLength?.(raw.length);
+      request.resolve(message.result);
+    } catch (error) {
+      request.reject(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 }

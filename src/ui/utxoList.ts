@@ -23,8 +23,8 @@ export const utxoConfirmations = (utxo: ElectrumUtxo, blockHeight: number) =>
       ? Math.max(0, blockHeight - utxo.height + 1)
       : utxo.confirmations;
 
-export const utxoPage = (
-  utxos: readonly ElectrumUtxo[],
+export const utxoPage = <T>(
+  utxos: readonly T[],
   requestedPage: number,
 ) => {
   const pageCount = Math.max(1, Math.ceil(utxos.length / UTXO_PAGE_SIZE));

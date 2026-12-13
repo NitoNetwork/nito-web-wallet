@@ -27,21 +27,27 @@ import {
   type SyntheticEvent,
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import Image from 'next/image';
 
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { InfoTip } from '@/components/info-tip';
 import { LocalizedForm } from '@/components/localized-form';
+import { OrchardSend } from '@/components/orchard-send';
+import { OrchardConsolidationPanel } from '@/components/orchard-consolidation';
+import { OrchardThreadSettings } from '@/components/orchard-thread-settings';
 import { RecoveryPhraseCopy } from '@/components/recovery-phrase-copy';
 import { WalletBalance } from '@/components/wallet-balance';
 import { WalletUtxoList } from '@/components/wallet-utxo-list';
-import type { WalletSessionSummary } from '@/src/crypto/workerProtocol';
+import type { DerivedOrchardAddress, WalletSessionSummary } from '@/src/crypto/workerProtocol';
 import {
   DEFAULT_HD_RECEIVE_ACCOUNT_KEY,
   HD_ACCOUNT_TEMPLATES,
@@ -58,6 +64,9 @@ import {
 } from '@/src/i18n';
 import { translateNetworkError, translateWalletError } from '@/src/i18nError';
 import { nitoTransactionExplorerUrl } from '@/src/network/explorer';
+import { readOrchardState } from '@/src/network/orchardCompact';
+import { encodeWalletAddressForNetwork, NitoElectrumClient } from '@/src/network/electrum';
+import { orchardWalletActive, type NitoNetwork } from '@/src/network/nitoNetworks';
 import {
   AUTO_LOCK_MINUTE_OPTIONS,
   BACKGROUND_LOCK_SECOND_OPTIONS,
@@ -70,7 +79,7 @@ import {
   WalletNetworkController,
   type WalletNetworkState,
 } from '@/src/services/walletNetworkController';
-import { createAddressQr } from '@/src/ui/addressQr';
+import { createAddressQr, createOrchardAddressQr } from '@/src/ui/addressQr';
 import { formatNitoAmount } from '@/src/ui/formatNito';
 import {
   manualSyncAvailableAt,
@@ -89,6 +98,7 @@ import {
 import { isTransparentUtxoSpendable } from '@/src/wallet/coinbaseMaturity';
 import { changeAccountForWallet } from '@/src/wallet/changePolicy';
 import { prepareMaxRecipients } from '@/src/wallet/sendRecipientPolicy';
+import type { OrchardBalance, OrchardCancellationQuote, OrchardMaxQuote, OrchardWallet } from '@/src/wallet/orchardWallet';
 import {
   acceptedTransactionAddresses,
   walletTransactionIsUnconfirmed,
@@ -120,6 +130,8 @@ import {
   type TransparentSendOutput,
   type TransparentConsolidationPlan,
 } from '@/src/wallet/transparentSend';
+import { WALLET_NETWORK_LOGOS } from './wallet-network-brand';
+import { WalletSyncFrame } from './wallet-sync-frame';
 
 const INPUT_CLASS =
   'mt-2 min-h-12 w-full rounded-2xl border border-sky-200/[0.12] bg-[#050d1a] px-4 py-3 text-sm text-slate-100 outline-none transition-all duration-200 placeholder:text-slate-600 hover:border-sky-200/20 hover:bg-[#07111f] focus:border-sky-300/55 focus:ring-4 focus:ring-sky-300/10';
@@ -129,7 +141,10 @@ const ACCOUNT_ZERO_EXTERNAL: Omit<HdAddressSequence, 'accountKey'> = {
 };
 const DISCONNECTED_SESSION_LOCK_DELAY_MS = 15_000;
 type WalletDashboardProps = {
+  chain: NitoNetwork;
   summary: WalletSessionSummary;
+  orchard?: OrchardWallet;
+  prepareNetworkSession: (sessionId: string, orchardEnabled: boolean) => Promise<null>;
   autoLockMinutes: AutoLockMinutes;
   backgroundLockSeconds: BackgroundLockSeconds;
   deriveAddresses: HdAddressDeriver;
@@ -138,8 +153,42 @@ type WalletDashboardProps = {
   onAutoLockMinutesChange: (minutes: AutoLockMinutes) => void;
   onBackgroundLockSecondsChange: (seconds: BackgroundLockSeconds) => void;
   onSensitiveRevealChange: (revealed: boolean) => void;
+  onNetworkSwitchBusyChange: (busy: boolean) => void;
   onLock: () => void | Promise<void>;
 };
+
+export function WalletDashboard(props: WalletDashboardProps) {
+  const { chain, deriveAddresses: deriveWorkerAddresses } = props;
+  const summary = useMemo(() => {
+    if (chain === 'mainnet') return props.summary;
+    return {
+      ...props.summary,
+      primaryAddresses: props.summary.primaryAddresses.map((entry) => ({
+        ...entry,
+        address: encodeWalletAddressForNetwork(entry.address, entry.scriptHex, chain),
+      })),
+    };
+  }, [props.summary, chain]);
+  const deriveAddresses = useCallback<HdAddressDeriver>(
+    async (sessionId, requests) => {
+      const entries = await deriveWorkerAddresses(sessionId, requests);
+      if (chain === 'mainnet') return entries;
+      return entries.map((entry) => ({
+        ...entry,
+        address: encodeWalletAddressForNetwork(entry.address, entry.scriptHex, chain),
+      }));
+    },
+    [deriveWorkerAddresses, chain],
+  );
+  return (
+    <NetworkWalletDashboard
+      key={chain}
+      {...props}
+      summary={summary}
+      deriveAddresses={deriveAddresses}
+    />
+  );
+}
 
 export type MnemonicReveal = (
   password?: string,
@@ -159,6 +208,9 @@ type SendPreview = {
   scannedAt: string;
 };
 
+const emptySubscription = () => () => {};
+const emptyWave = () => undefined;
+
 type ConsolidationPreview = {
   plan: TransparentConsolidationPlan;
   feePerVbyte: bigint;
@@ -170,6 +222,7 @@ type BroadcastReceipt = {
   txid: string;
   watchAddresses: string[];
   replacementOf?: string;
+  orchard?: boolean;
   rbf?: {
     original: PreparedTransparentSend;
     sourceSnapshot: TransparentWalletSnapshot;
@@ -179,14 +232,8 @@ type BroadcastReceipt = {
 
 type WalletView = 'home' | 'receive' | 'send' | 'utxos' | 'settings';
 
-const satsToInputAmount = (sats: bigint) => {
-  const whole = sats / BigInt(100_000_000);
-  const fraction = (sats % BigInt(100_000_000))
-    .toString()
-    .padStart(8, '0')
-    .replace(/0+$/u, '');
-  return fraction ? `${whole}.${fraction}` : whole.toString();
-};
+const toBigInt = BigInt;
+const ZERO_SATS = BigInt(0);
 
 const sourceLabelKey = (summary: WalletSessionSummary): TranslationKey => {
   if (summary.source === 'bip39-hd') return 'wallet.bip39';
@@ -288,8 +335,10 @@ function WalletSessionActions({
   );
 }
 
-export function WalletDashboard({
+function NetworkWalletDashboard({
   summary,
+  orchard,
+  prepareNetworkSession,
   autoLockMinutes,
   backgroundLockSeconds,
   deriveAddresses,
@@ -298,20 +347,63 @@ export function WalletDashboard({
   onAutoLockMinutesChange,
   onBackgroundLockSecondsChange,
   onSensitiveRevealChange,
+  onNetworkSwitchBusyChange,
   onLock,
+  chain,
 }: WalletDashboardProps) {
   const { language, t } = useI18n();
   const translatorRef = useRef(t);
   const [activeView, setActiveView] = useState<WalletView>('home');
   const [network, setNetwork] = useState<WalletNetworkState>();
-  const [selectedFamily, setSelectedFamily] = useState<HdAccountKey>(() =>
-    defaultFamilyFor(summary),
+  const electrumRef = useRef<NitoElectrumClient | undefined>(undefined);
+  const [orchardBalance, setOrchardBalance] = useState<OrchardBalance>();
+  const [orchardSyncFailed, setOrchardSyncFailed] = useState(false);
+  const [orchardSyncing, setOrchardSyncing] = useState(false);
+  const [orchardSyncPercent, setOrchardSyncPercent] = useState<number>();
+  const [orchardRefreshRevision, setOrchardRefreshRevision] = useState(0);
+  const [headerHash, setHeaderHash] = useState<string>();
+  const [feedCursor, setFeedCursor] = useState<string | null>(null);
+  const mempoolRefresh = useRef({ scanning: false, dirty: false });
+  const orchardLastSync = useRef<{ tip: number; hash?: string; revision: number } | undefined>(undefined);
+  const [orchardAddress, setOrchardAddress] = useState<DerivedOrchardAddress>();
+  const [orchardAddressBusy, setOrchardAddressBusy] = useState(false);
+  const [sendSource, setSendSource] = useState<'transparent' | 'orchard'>('transparent');
+  const [orchardPaymentBusy, setOrchardPaymentBusy] = useState(false);
+  const orchardAddressOperation = useRef(0);
+  const orchardIssuedIndices = useRef(new Set<number>());
+  const [verifiedHeight, setVerifiedHeight] = useState<number>();
+  const [readerSuspended, setReaderSuspended] = useState(false);
+  const orchardEnabled = orchardWalletActive(chain, verifiedHeight);
+  const showOrchard = orchardEnabled && Boolean(orchard);
+  const wave = useSyncExternalStore(orchard?.consolidation?.subscribe ?? emptySubscription,
+    orchard?.consolidation?.getSnapshot ?? emptyWave, emptyWave);
+  const hasOrchardFunds = showOrchard && Boolean(orchardBalance?.availableNotes.length || wave);
+  const transparentSendSelected = !hasOrchardFunds || sendSource === 'transparent';
+  const showOrchardReceipt = showOrchard && !hasOrchardFunds &&
+    Boolean(orchardBalance?.retryablePayment || orchardBalance?.pendingReceipt);
+  const [keyStatus, setKeyStatus] = useState<'loading' | 'ready' | 'failed'>('ready');
+  const [keyAttempt, setKeyAttempt] = useState(0);
+  const requestOrchardSync = useCallback(
+    () => setOrchardRefreshRevision((revision) => revision + 1),
+    [],
   );
+  const [receiveFormat, setReceiveFormat] = useState<HdAccountKey | 'orchard'>(() => defaultFamilyFor(summary));
+  const [orchardReceiveConfirmed, setOrchardReceiveConfirmed] = useState(false);
+  const receivingOrchard = showOrchard && receiveFormat === 'orchard';
+  const receiveNeedsConfirmation = receivingOrchard && !orchardReceiveConfirmed;
+  const showReceiveAddress = !receiveNeedsConfirmation;
+  const selectedFamily = receiveFormat === 'orchard' ? defaultFamilyFor(summary) : receiveFormat;
   const [issuedAddress, setIssuedAddress] = useState<IssuedHdAddress>();
   const [addressBusy, setAddressBusy] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [sendBusy, setSendBusy] = useState(false);
   const [sendError, setSendError] = useState<string>();
+  const [orchardMaxNotice, setOrchardMaxNotice] = useState<{
+    recipientId: number;
+    limit: NonNullable<OrchardMaxQuote['noteLimit']>;
+    notes: OrchardBalance['availableNotes'];
+    rate: bigint;
+  }>();
   const [feeRate, setFeeRate] = useState(DEFAULT_FEE_PER_VBYTE.toString());
   const [automaticFee, setAutomaticFee] = useState<{
     scope: string;
@@ -345,9 +437,13 @@ export function WalletDashboard({
   const [manualSyncCooldownOpen, setManualSyncCooldownOpen] = useState(false);
   const [manualSyncCooldownSeconds, setManualSyncCooldownSeconds] = useState(0);
   const [broadcastReceipt, setBroadcastReceipt] = useState<BroadcastReceipt>();
-  const [rbfQuote, setRbfQuote] = useState<TransparentRbfCancellationQuote>();
+  const [rbfQuote, setRbfQuote] = useState<TransparentRbfCancellationQuote | OrchardCancellationQuote>();
   const [rbfBusy, setRbfBusy] = useState(false);
   const [rbfError, setRbfError] = useState<string>();
+  const networkSwitchBusy = sendBusy || rbfBusy || orchardPaymentBusy || Boolean(wave?.running);
+  useLayoutEffect(() => {
+    onNetworkSwitchBusyChange(networkSwitchBusy);
+  }, [networkSwitchBusy, onNetworkSwitchBusyChange]);
   const clearTranslatedStatus = useCallback(() => {
     setBackupError(undefined);
     setLocalError(undefined);
@@ -477,12 +573,51 @@ export function WalletDashboard({
 
   useEffect(() => {
     let active = true;
-    const controller = new WalletNetworkController();
+    const electrum = new NitoElectrumClient(undefined, { network: chain });
+    electrumRef.current = electrum;
+    const controller = new WalletNetworkController(
+      () => electrum,
+      undefined,
+      chain,
+    );
     const addressManager = summary.hd
-      ? new HdAddressManager(summary.sessionId, deriveAddresses)
+      ? new HdAddressManager(summary.sessionId, deriveAddresses, chain)
       : undefined;
     controllerRef.current = controller;
     addressManagerRef.current = addressManager;
+    let previouslyEnabled = false;
+    const updateTip = (connected: boolean) => {
+      if (!active) return;
+      const hash = connected ? electrum.tipHash : undefined;
+      const height = hash ? electrum.blockHeight : undefined;
+      const enabled = orchardWalletActive(chain, height);
+      orchard?.setChainTip(height, connected ? undefined : 'connection-lost');
+      if (connected) setReaderSuspended(false);
+      else if (previouslyEnabled) setReaderSuspended(true);
+      setVerifiedHeight(height);
+      setHeaderHash(hash);
+      if (previouslyEnabled && !enabled) {
+        orchardAddressOperation.current++;
+        orchardLastSync.current = undefined;
+        setOrchardBalance(undefined);
+        setOrchardAddress(undefined);
+        setOrchardAddressBusy(false);
+        setOrchardReceiveConfirmed(false);
+        setOrchardSyncFailed(false);
+        setOrchardSyncing(false);
+        setOrchardSyncPercent(undefined);
+        setReceiveFormat(format => format === 'orchard' ? defaultFamilyFor(summary) : format);
+        setSendSource('transparent');
+        setOrchardMaxNotice(undefined);
+        setFeedCursor(null);
+        sendDraftRevision.current++;
+        setSendPreview(undefined);
+        setPreparedSend(undefined);
+      }
+      previouslyEnabled = enabled;
+    };
+    const stopHeight = electrum.subscribeBlockHeight(() => updateTip(electrum.connected));
+    const stopConnection = electrum.subscribeConnectionState(({ connected }) => updateTip(connected));
     const unsubscribe = controller.subscribe((state) => {
       if (active) {
         setNetwork(state);
@@ -509,23 +644,29 @@ export function WalletDashboard({
       active = false;
       addressOperationRef.current += 1;
       unsubscribe();
+      stopHeight();
+      stopConnection();
+      orchard?.setChainTip(undefined);
       controller.close();
+      if (electrumRef.current === electrum) electrumRef.current = undefined;
       if (controllerRef.current === controller)
         controllerRef.current = undefined;
       if (addressManagerRef.current === addressManager)
         addressManagerRef.current = undefined;
     };
-  }, [deriveAddresses, summary]);
+  }, [chain, deriveAddresses, orchard, summary]);
 
   const snapshot = network?.record?.snapshot;
   const spendableUtxoCount =
     snapshot?.utxos.filter(isTransparentUtxoSpendable).length ?? 0;
-  const needsFee = activeView === 'send' || (activeView === 'home' && spendableUtxoCount >= 21);
+  const orchardNoteCount = showOrchard ? orchardBalance?.availableNotes.length ?? 0 : 0;
+  const needsFee = activeView === 'send' || (activeView === 'home' && (spendableUtxoCount >= 21 || orchardNoteCount >= 11 || Boolean(wave)));
   const feeScope = needsFee && network?.record?.status === 'fresh'
     ? JSON.stringify([summary.sessionId, network.record.serverUrl, activeView])
     : undefined;
   const quotedFee = automaticFee?.scope === feeScope ? automaticFee : undefined;
   const feeReady = customFeeEnabled || quotedFee !== undefined;
+  const orchardDraftKey = JSON.stringify([recipients, customFeeEnabled, customFeeEnabled ? feeRate : quotedFee?.rate.toString()]);
 
   // Quote once when the fee form opens and pin its rate through preview and signing.
   useEffect(() => {
@@ -546,9 +687,124 @@ export function WalletDashboard({
     };
   }, [feeScope]);
 
+  const orchardTip = network?.status === 'ready' ||
+    (network?.status === 'scanning' && network.record?.status !== 'stale')
+    ? network.blockHeight
+    : undefined;
+  const orchardFresh = orchardBalance !== undefined &&
+    orchardTip !== undefined &&
+    orchardBalance.height === orchardTip && orchardBalance.tip === headerHash &&
+    !orchardSyncing &&
+    !orchardSyncFailed;
+  // A transient outage need not destroy the unlocked wallet's local tree.
+  // The balance and all spending stay gated on a freshly verified header.
+  const keepOrchardSession = orchardEnabled || readerSuspended || Boolean(wave);
+  const proving = wave?.running === 'preparing' || orchardPaymentBusy;
+  useEffect(() => {
+    if (proving) return electrumRef.current?.keepAliveWhileProving();
+  }, [chain, summary, deriveAddresses, orchard, proving]);
+  useEffect(() => {
+    let active = true;
+    void prepareNetworkSession(summary.sessionId, keepOrchardSession).then(
+      () => { if (active) setKeyStatus('ready'); },
+      () => { if (active) setKeyStatus('failed'); },
+    );
+    return () => { active = false; };
+  }, [chain, keepOrchardSession, keyAttempt, prepareNetworkSession, summary.sessionId]);
+  useEffect(() => {
+    if (!showOrchard) return;
+    return electrumRef.current?.watchOrchardMempool(cursor => {
+      setFeedCursor(cursor);
+      if (mempoolRefresh.current.scanning) mempoolRefresh.current.dirty = true;
+      else requestOrchardSync();
+    });
+  }, [chain, showOrchard, summary, requestOrchardSync]);
+  const pendingView = orchardBalance?.tip === headerHash && orchardTip === orchardBalance?.height &&
+    feedCursor && orchardBalance?.mempool?.revision === feedCursor ? orchardBalance.mempool : undefined;
+  useEffect(() => {
+    const awaitingBatch = wave?.batches.some(b => b.txid && b.status !== 'confirmed' && b.status !== 'conflict' && b.status !== 'mempool');
+    if ((orchardBalance?.mempool?.awaitingObservation || awaitingBatch) && !orchardSyncing && !orchardPaymentBusy) {
+      const timer = window.setTimeout(requestOrchardSync, 5000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [orchardBalance, orchardPaymentBusy, orchardSyncing, requestOrchardSync, wave]);
+  const pendingOrchardSats = showOrchard && orchardBalance
+    ? orchardBalance.pendingOutgoingSats
+    : ZERO_SATS;
+  const pendingOrchardReceipts = pendingView?.incoming ?? ZERO_SATS;
+  const projectedOrchard = (orchardBalance?.confirmedSats ?? ZERO_SATS)
+    + pendingOrchardReceipts
+    - (pendingView?.reserved ?? ZERO_SATS)
+    - ((pendingView ? orchardBalance?.consolidationFees?.unobserved : orchardBalance?.consolidationFees?.totalPending) ?? ZERO_SATS)
+    - (pendingView?.localPaymentObserved ? ZERO_SATS : pendingOrchardSats);
+  const orchardNet = showOrchard && projectedOrchard > ZERO_SATS ? projectedOrchard : ZERO_SATS;
+
+  useEffect(() => {
+    if (orchardTip === undefined) orchardLastSync.current = undefined;
+    const electrum = electrumRef.current;
+    if (!electrum || !orchard || !showOrchard || orchardTip === undefined || orchardPaymentBusy) return;
+    if (
+      orchardLastSync.current?.tip === orchardTip &&
+      orchardLastSync.current.hash === headerHash &&
+      orchardLastSync.current.revision === orchardRefreshRevision
+    ) return;
+    const controller = new AbortController();
+    mempoolRefresh.current = { scanning: true, dirty: false };
+    setOrchardSyncing(true);
+    setOrchardSyncPercent(undefined);
+    setOrchardSyncFailed(false);
+    void orchard.sync(controller.signal, electrum, percent => {
+      if (!controller.signal.aborted) setOrchardSyncPercent(percent);
+    })
+      .then((balance) => {
+        if (controller.signal.aborted) return;
+        setOrchardBalance(balance);
+        if (!balance.availableNotes.length && !orchard.consolidation.getSnapshot()) setSendSource('transparent');
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setOrchardBalance(undefined);
+          if (!orchard.consolidation.getSnapshot()) setSendSource('transparent');
+          setOrchardSyncFailed(true);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          orchardLastSync.current = { tip: orchardTip, hash: headerHash, revision: orchardRefreshRevision };
+          setOrchardSyncing(false);
+          setOrchardSyncPercent(undefined);
+          mempoolRefresh.current.scanning = false;
+          if (mempoolRefresh.current.dirty) requestOrchardSync();
+        }
+      });
+    return () => {
+      controller.abort();
+      mempoolRefresh.current.scanning = false;
+      setOrchardSyncPercent(undefined);
+    };
+  }, [orchard, orchardPaymentBusy, orchardRefreshRevision, orchardTip, headerHash, showOrchard, requestOrchardSync]);
+
+  useEffect(() => {
+    if (!showOrchard || orchardTip === undefined || orchardPaymentBusy || orchardSyncing) return;
+    if (orchardBalance?.height === orchardTip && orchardBalance.tip === headerHash &&
+        (!feedCursor || pendingView)) return;
+    // The compact index can trail the Electrum tip briefly while a block is indexed.
+    const retry = window.setTimeout(requestOrchardSync, 5_000);
+    return () => window.clearTimeout(retry);
+  }, [orchardBalance, orchardPaymentBusy, orchardSyncing, orchardTip, requestOrchardSync, showOrchard, headerHash, feedCursor, pendingView]);
+
+  useEffect(() => () => {
+    orchardAddressOperation.current += 1;
+  }, []);
   const homeBalance = snapshot
     ? walletHomeBalancePresentation(snapshot)
     : undefined;
+  const minedReplacement = orchardBalance?.confirmedReplacement;
+  if (broadcastReceipt?.orchard && minedReplacement?.replacementOf === broadcastReceipt.txid) {
+    setBroadcastReceipt({ ...minedReplacement, orchard: true, watchAddresses: [] });
+    setRbfQuote(undefined);
+    setRbfError(undefined);
+  }
   const broadcastIsUnconfirmed = Boolean(
     broadcastReceipt &&
     snapshot &&
@@ -556,30 +812,24 @@ export function WalletDashboard({
   );
   const broadcastIsConfirmed = Boolean(
     broadcastReceipt &&
-    snapshot?.history.some(
-      (entry) =>
-        entry.txid.toLowerCase() === broadcastReceipt.txid.toLowerCase() &&
-        entry.height > 0,
-    ),
+    (broadcastReceipt.orchard ? orchardBalance?.confirmedTxids.has(broadcastReceipt.txid) :
+      snapshot?.history.some(entry => entry.txid === broadcastReceipt.txid && entry.height > 0)),
   );
   const canAttemptRbf = Boolean(
-    broadcastReceipt?.rbf &&
-    broadcastIsUnconfirmed &&
+    (broadcastReceipt?.orchard ? orchardFresh && !broadcastReceipt.replacementOf &&
+      orchardBalance?.pendingReceipt?.txid === broadcastReceipt.txid : broadcastReceipt?.rbf && broadcastIsUnconfirmed) &&
     network?.status === 'ready' &&
     network.record?.status === 'fresh',
   );
   const broadcastOriginalIsConfirmed = Boolean(
     broadcastReceipt?.replacementOf &&
-    snapshot?.history.some(
-      (entry) =>
-        entry.txid.toLowerCase() ===
-          broadcastReceipt.replacementOf?.toLowerCase() && entry.height > 0,
-    ),
+    (broadcastReceipt.orchard ? orchardBalance?.confirmedTxids.has(broadcastReceipt.replacementOf) :
+      snapshot?.history.some(entry => entry.txid === broadcastReceipt.replacementOf && entry.height > 0)),
   );
 
   useEffect(() => {
     if (
-      !broadcastReceipt ||
+      !broadcastReceipt || broadcastReceipt.orchard ||
       broadcastIsConfirmed ||
       broadcastOriginalIsConfirmed
     )
@@ -617,7 +867,7 @@ export function WalletDashboard({
   );
 
   useEffect(() => {
-    if (!summary.hd || network?.status !== 'ready' || !snapshot) return;
+    if (!showReceiveAddress || receivingOrchard || !summary.hd || network?.status !== 'ready' || !snapshot) return;
     if (issuedAddress && issuedAddress.accountKey === selectedFamily) {
       return;
     }
@@ -642,9 +892,11 @@ export function WalletDashboard({
   }, [
     issuedAddress,
     network?.status,
+    receivingOrchard,
     selectedFamily,
     selectedSequence,
     snapshot,
+    showReceiveAddress,
     summary.hd,
   ]);
 
@@ -656,15 +908,62 @@ export function WalletDashboard({
     [summary.primaryAddresses],
   );
 
-  const receiveAddress = summary.hd
-    ? issuedAddress?.address
-    : singleKeyAddress?.address;
-  const receivePath = summary.hd ? issuedAddress?.path : undefined;
-  const receiveIndex = summary.hd ? issuedAddress?.index : undefined;
+  const receiveBusy = receivingOrchard ? orchardAddressBusy : addressBusy;
+  const selectedHdAddress = receivingOrchard
+    ? orchardAddress
+    : (issuedAddress?.accountKey === selectedFamily ? issuedAddress : undefined);
+  const displayedHdAddress =
+    summary.hd && showReceiveAddress && !receiveBusy ? selectedHdAddress : undefined;
+  const receiveAddress = summary.hd ? displayedHdAddress?.address : singleKeyAddress?.address;
+  const receiveIndexSuffix = displayedHdAddress
+    ? t('receive.indexSuffix', { index: displayedHdAddress.index })
+    : '';
+  const receiveLabel = receivingOrchard ? t('orchard.family') : familyFor(selectedFamily).label;
   const receiveQr = useMemo(
-    () => (receiveAddress ? createAddressQr(receiveAddress) : undefined),
-    [receiveAddress],
+    () => receiveAddress
+      ? receivingOrchard
+        ? createOrchardAddressQr(receiveAddress)
+        : createAddressQr(receiveAddress, chain)
+      : undefined,
+    [chain, receiveAddress, receivingOrchard],
   );
+
+  const issueOrchardAddress = async () => {
+    if (
+      !showReceiveAddress || !receivingOrchard || !orchard ||
+      !orchardFresh || !orchardBalance || orchardAddressBusy
+    ) return;
+    const operation = ++orchardAddressOperation.current;
+    let index = 0;
+    if (orchardAddress) {
+      const used = new Set(orchardBalance.usedIndices);
+      while (used.has(index) || orchardIssuedIndices.current.has(index)) index += 1;
+    }
+    setOrchardAddressBusy(true);
+    setLocalError(undefined);
+    setNotice(undefined);
+    try {
+      const address = await orchard.deriveAddress(index);
+      if (operation !== orchardAddressOperation.current) return;
+      orchardIssuedIndices.current.add(index);
+      setOrchardAddress(address);
+    } catch (caught: unknown) {
+      if (operation === orchardAddressOperation.current)
+        setLocalError(translateWalletError(caught, t));
+    } finally {
+      if (operation === orchardAddressOperation.current) setOrchardAddressBusy(false);
+    }
+  };
+
+  const issueInitialOrchardAddress = useEffectEvent(() => {
+    void issueOrchardAddress();
+  });
+  useEffect(() => {
+    if (activeView === 'receive' && showReceiveAddress && receivingOrchard && orchardFresh && !orchardAddress) {
+      const frame = requestAnimationFrame(() => issueInitialOrchardAddress());
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [activeView, orchardAddress, orchardFresh, receivingOrchard, showReceiveAddress]);
 
   if (
     network?.status === 'error' ||
@@ -675,14 +974,16 @@ export function WalletDashboard({
     return (
       <>
         <WalletScanGate
+          chain={chain}
           error={localError ?? translateNetworkError(network?.errorCode, t)}
           network={network}
           onExit={onLock}
           onRetry={() => void refreshWallet()}
           singleKey={!summary.hd}
         />
-        {broadcastReceipt ? (
+        {broadcastReceipt && (!broadcastReceipt.orchard || showOrchard) ? (
           <TransactionBroadcastDialog
+            chain={chain}
             busy={rbfBusy}
             canAttemptRbf={false}
             error={rbfError}
@@ -706,6 +1007,7 @@ export function WalletDashboard({
   if (manualSyncInProgress) {
     return (
       <WalletScanGate
+        chain={chain}
         network={network}
         onExit={onLock}
         onRetry={() => undefined}
@@ -714,15 +1016,14 @@ export function WalletDashboard({
     );
   }
 
-  async function copyReceiveAddress() {
-    if (!receiveAddress) return;
-    try {
-      await navigator.clipboard.writeText(receiveAddress);
-      setNotice(t('notice.addressCopied'));
-      setLocalError(undefined);
-    } catch (caught: unknown) {
-      setLocalError(translateWalletError(caught, t, 'copy'));
-    }
+  function selectReceiveFormat(format: HdAccountKey | 'orchard') {
+    if (receiveFormat === format) return;
+    addressOperationRef.current += 1;
+    setReceiveFormat(format);
+    setIssuedAddress(undefined);
+    setAddressBusy(false);
+    setLocalError(undefined);
+    setNotice(undefined);
   }
 
   async function reserveNewAddress() {
@@ -797,8 +1098,8 @@ export function WalletDashboard({
     setLocalError(undefined);
     setNotice(undefined);
     try {
-      await controllerRef.current?.refresh();
-      return true;
+      const state = await controllerRef.current?.refresh();
+      return state?.status === 'ready';
     } catch (caught: unknown) {
       setLocalError(translateWalletError(caught, t, 'network'));
       return false;
@@ -820,8 +1121,15 @@ export function WalletDashboard({
     manualSyncAvailableAtRef.current = manualSyncAvailableAt(now);
     setManualSyncCooldownOpen(false);
     setManualSyncInProgress(true);
+    if (showOrchard) {
+      setOrchardBalance(undefined);
+      setOrchardSyncFailed(false);
+      requestOrchardSync();
+    }
     try {
-      if (await refreshWallet()) setNotice(t('wallet.refreshComplete'));
+      if (await refreshWallet()) {
+        setNotice(t('wallet.refreshComplete'));
+      }
     } finally {
       setManualSyncInProgress(false);
     }
@@ -829,6 +1137,7 @@ export function WalletDashboard({
 
   const invalidateSend = () => {
     sendDraftRevision.current++;
+    setOrchardMaxNotice(undefined);
     setSendPreview(undefined);
     setPreparedSend(undefined);
     setConsolidationPreview(undefined);
@@ -859,6 +1168,11 @@ export function WalletDashboard({
     invalidateSend();
   };
 
+  const clearRecipients = () => {
+    setOrchardMaxNotice(undefined);
+    setRecipients([{ id: nextRecipientIdRef.current++, address: '', amount: '' }]);
+  };
+
   const parseFeeRate = () => {
     if (!customFeeEnabled) {
       if (!quotedFee) throw new TransparentSendError('invalid-fee-rate');
@@ -881,6 +1195,7 @@ export function WalletDashboard({
     const accountKey = changeAccountForWallet(
       outputs.map((output) => output.address),
       summary,
+      chain,
     );
     const changeTemplate = HD_ACCOUNT_TEMPLATES.find(
       (template) => template.key === accountKey,
@@ -1018,6 +1333,7 @@ export function WalletDashboard({
   }
 
   async function previewSend() {
+    if (!transparentSendSelected) return;
     setSendBusy(true);
     setSendError(undefined);
     setSendPreview(undefined);
@@ -1029,12 +1345,15 @@ export function WalletDashboard({
       const outputs = recipientOutputs();
       const feePerVbyte = parseFeeRate();
       const context = await ensureSendChange(outputs);
+      const revision = sendDraftRevision.current;
       const estimate = await estimateTransparentMultiSend({
         snapshot: context.snapshot,
+        orchardHeight: electrumRef.current?.tipHash ? electrumRef.current.blockHeight : undefined,
         outputs,
         feePerVbyte,
         changeAddress: context.changeAddress,
       });
+      if (revision !== sendDraftRevision.current) return;
       assertTransparentSendFitsAvailable(estimate.fitsAvailable);
       setSendPreview({
         outputs,
@@ -1058,13 +1377,25 @@ export function WalletDashboard({
     setSendBusy(true);
     try {
       const feePerVbyte = parseFeeRate();
-      const { outputs, targetIndex } = prepareMaxRecipients(recipients, selected);
-      const context = await ensureSendChange(outputs);
-      const { amountSats } = await calculateMaxTransparentSendAmount({
-        ...context, outputs, targetIndex, feePerVbyte,
-      });
+      const { outputs, targetIndex } = prepareMaxRecipients(
+        recipients, selected, transparentSendSelected ? parseNitoAmountToSats
+          : amount => parseNitoAmountToSats(amount, { minimumSats: BigInt(1) }),
+      );
+      let amountSats: bigint;
+      let noteLimit: OrchardMaxQuote['noteLimit'];
+      if (transparentSendSelected) {
+        const context = await ensureSendChange(outputs);
+        ({ amountSats } = await calculateMaxTransparentSendAmount({ ...context, orchardHeight: electrumRef.current?.tipHash ? electrumRef.current.blockHeight : undefined, outputs, targetIndex, feePerVbyte }));
+      } else {
+        if (!orchard || !orchardFresh) return;
+        ({ amountSats, noteLimit } = await orchard.quoteMaxAmount(outputs, targetIndex, { rate: feePerVbyte, automatic: !customFeeEnabled }));
+      }
       if (sendDraftRevision.current !== revision) return;
-      updateRecipient(recipients[selected]!.id, 'amount', satsToInputAmount(amountSats));
+      const recipientId = recipients[selected]!.id;
+      updateRecipient(recipientId, 'amount', formatNitoAmount(amountSats, { language, useGrouping: false }));
+      if (noteLimit && orchardBalance) {
+        setOrchardMaxNotice({ recipientId, limit: noteLimit, notes: orchardBalance.availableNotes, rate: feePerVbyte });
+      }
     } catch (caught: unknown) {
       if (sendDraftRevision.current === revision) setSendError(translateWalletError(caught, t));
     } finally {
@@ -1072,8 +1403,23 @@ export function WalletDashboard({
     }
   }
 
+  async function reviewMaxConsolidation() {
+    if (!orchard || !orchardFresh || sendBusy || wave || !orchardMaxNotice) return;
+    const revision = sendDraftRevision.current;
+    setSendBusy(true);
+    setSendError(undefined);
+    try {
+      const review = await orchard.quoteConsolidation({ rate: parseFeeRate(), automatic: !customFeeEnabled });
+      if (sendDraftRevision.current === revision) orchard.consolidation.show(review, orchardDraftKey);
+    } catch (caught) {
+      if (sendDraftRevision.current === revision) setSendError(translateWalletError(caught, t));
+    } finally {
+      setSendBusy(false);
+    }
+  }
+
   async function signSend() {
-    if (!sendPreview) return;
+    if (!sendPreview || !transparentSendSelected) return;
     setSendBusy(true);
     setSendError(undefined);
     try {
@@ -1089,11 +1435,18 @@ export function WalletDashboard({
           code: 'SNAPSHOT_CHANGED',
         });
       }
+      const revision = sendDraftRevision.current;
       const prepared = await buildTransparentMultiSend({
         sessionId: summary.sessionId,
         snapshot: current.record.snapshot,
+        orchardHeight: electrumRef.current?.tipHash ? electrumRef.current.blockHeight : undefined,
         outputs: sendPreview.outputs,
         signPsbt,
+        getShieldAnchor: async () => {
+          const client = electrumRef.current;
+          if (!client?.tipHash || !orchardWalletActive(chain, client.blockHeight)) throw new TransparentSendError('recipient-address-invalid');
+          return (await readOrchardState(client, AbortSignal.timeout(30_000), chain)).expectedRoot;
+        },
         feePerVbyte: sendPreview.feePerVbyte,
         changeAddress: sendPreview.changeAddress,
       });
@@ -1105,6 +1458,7 @@ export function WalletDashboard({
       ) {
         throw new TransparentSendError('signed-transaction-mismatch');
       }
+      if (revision !== sendDraftRevision.current) throw new TransparentSendError('signed-transaction-mismatch');
       setPreparedSend(prepared);
     } catch (caught: unknown) {
       setPreparedSend(undefined);
@@ -1115,7 +1469,7 @@ export function WalletDashboard({
   }
 
   async function broadcastSend() {
-    if (!preparedSend) return;
+    if (!preparedSend || !transparentSendSelected) return;
     setSendBusy(true);
     setSendError(undefined);
     try {
@@ -1142,6 +1496,7 @@ export function WalletDashboard({
         });
       }
       setActiveView('home');
+      setSendSource('transparent');
       setNotice(undefined);
       setRbfQuote(undefined);
       setRbfError(undefined);
@@ -1156,10 +1511,7 @@ export function WalletDashboard({
           returnAddress: rbfContext.returnAddress,
         },
       });
-      setRecipients([
-        { id: nextRecipientIdRef.current, address: '', amount: '' },
-      ]);
-      nextRecipientIdRef.current += 1;
+      clearRecipients();
       setSendPreview(undefined);
       setPreparedSend(undefined);
     } catch (caught: unknown) {
@@ -1180,6 +1532,12 @@ export function WalletDashboard({
 
   async function prepareRbfCancellation() {
     const receipt = broadcastReceipt;
+    if (receipt?.orchard && orchard) {
+      setRbfError(undefined);
+      try { setRbfQuote(orchard.quoteCancellation(receipt.txid)); }
+      catch (error) { setRbfError(translateWalletError(error, t)); }
+      return;
+    }
     if (!receipt?.rbf) return;
     setRbfBusy(true);
     setRbfError(undefined);
@@ -1229,7 +1587,20 @@ export function WalletDashboard({
 
   async function broadcastRbfCancellation() {
     const receipt = broadcastReceipt;
-    if (!receipt?.rbf || !rbfQuote) return;
+    if (!rbfQuote || !receipt) return;
+    if (!('feePerVbyte' in rbfQuote)) {
+      if (!receipt.orchard || !orchard || !orchardFresh || receipt.txid !== rbfQuote.replacesTxid) return;
+      setRbfBusy(true);
+      setRbfError(undefined);
+      try {
+        const txid = await orchard.cancelPayment(rbfQuote, new AbortController().signal);
+        setBroadcastReceipt({ txid, replacementOf: receipt.txid, orchard: true, watchAddresses: [] });
+        setRbfQuote(undefined);
+      } catch (error) { setRbfError(translateWalletError(error, t)); }
+      finally { setRbfBusy(false); requestOrchardSync(); }
+      return;
+    }
+    if (!receipt.rbf) return;
     setRbfBusy(true);
     setRbfError(undefined);
     try {
@@ -1464,7 +1835,9 @@ export function WalletDashboard({
 
   const coverage =
     snapshot?.coverage.filter((item) => item.mode === 'gap') ?? [];
-  const receiveAvailable = Boolean(receiveAddress);
+  const receiveAvailable = orchardEnabled
+    ? summary.hd || Boolean(singleKeyAddress)
+    : Boolean(receiveAddress);
   const navigation = [
     { key: 'home' as const, label: t('nav.home'), icon: House },
     ...(receiveAvailable
@@ -1477,7 +1850,7 @@ export function WalletDashboard({
         ]
       : []),
     { key: 'send' as const, label: t('nav.send'), icon: ArrowUpRight },
-    { key: 'utxos' as const, label: t('nav.utxos'), icon: Database },
+    { key: 'utxos' as const, label: t(showOrchard ? 'nav.utxos' : 'nav.transparentUtxos'), icon: Database },
     { key: 'settings' as const, label: t('nav.settings'), icon: Settings },
   ];
 
@@ -1512,6 +1885,203 @@ export function WalletDashboard({
     setBackupError(undefined);
   }
 
+  const maxNotice = !transparentSendSelected && orchardMaxNotice && orchardBalance &&
+    !orchardBalance.pendingOutgoingSats && (customFeeEnabled || quotedFee?.rate === orchardMaxNotice.rate) &&
+    orchardMaxNotice.notes.length === orchardBalance.availableNotes.length &&
+    orchardBalance.availableNotes.every((note, i) =>
+      note.position === orchardMaxNotice.notes[i].position && note.valueSats === orchardMaxNotice.notes[i].valueSats)
+    ? orchardMaxNotice : undefined;
+  const recipientFields = activeView === 'send' && recipients.map((recipient, index) => (
+    <div
+      key={recipient.id}
+      className="grid gap-3 rounded-2xl border border-white/8 bg-slate-950/45 p-3.5 lg:grid-cols-[minmax(0,1fr)_14rem_auto]"
+    >
+      <label className="text-xs font-semibold text-slate-300">
+        {t('send.recipient', { index: index + 1 })}
+        <input
+          className={`${INPUT_CLASS} max-sm:placeholder:text-xs`}
+          value={recipient.address}
+          ref={(element) => {
+            if (element) {
+              recipientAddressRefs.current[recipient.id] =
+                element;
+            } else {
+              delete recipientAddressRefs.current[recipient.id];
+            }
+          }}
+          spellCheck={false}
+          autoComplete="off"
+          placeholder={t('send.addressPlaceholder')}
+          required
+          onChange={(event) =>
+            updateRecipient(
+              recipient.id,
+              'address',
+              event.currentTarget.value,
+            )
+          }
+        />
+      </label>
+      <label className="text-xs font-semibold text-slate-300">
+        {t('send.amount')}
+        <div className="relative">
+          <input
+            className={`${INPUT_CLASS} pr-16 font-mono`}
+            value={recipient.amount}
+            aria-describedby={maxNotice?.recipientId === recipient.id ? `orchard-max-${recipient.id}` : undefined}
+            inputMode="decimal"
+            placeholder={t('send.amountPlaceholder')}
+            required
+            onChange={(event) =>
+              updateRecipient(
+                recipient.id,
+                'amount',
+                event.currentTarget.value,
+              )
+            }
+          />
+          <button
+            type="button"
+            aria-label={`${t('send.max')} · ${t('send.recipient', { index: index + 1 })}`}
+            className="absolute right-2 top-1/2 mt-1 min-h-8 min-w-10 -translate-y-1/2 rounded-md px-2 py-1 text-[10px] font-bold text-sky-200 hover:bg-sky-300/10 disabled:cursor-not-allowed disabled:opacity-40"
+            disabled={
+              !feeReady || sendBusy || (transparentSendSelected ? !snapshot.spendableSats : !orchardFresh || Boolean(orchardBalance?.pendingOutgoingSats))
+            }
+            onClick={() => void applyMax(index)}
+          >
+            {t('send.max')}
+          </button>
+        </div>
+      </label>
+      <div className="flex items-end justify-end">
+        <Button
+          aria-label={t('send.removeRecipient', {
+            index: index + 1,
+          })}
+          disabled={recipients.length === 1 || sendBusy}
+          size="icon"
+          type="button"
+          variant="ghost"
+          onClick={() => {
+            setRecipients((current) =>
+              current.filter(
+                (candidate) => candidate.id !== recipient.id,
+              ),
+            );
+            invalidateSend();
+          }}
+        >
+          <Trash2 aria-hidden="true" />
+        </Button>
+      </div>
+      {maxNotice?.recipientId === recipient.id ? (
+        <div className="space-y-2 rounded-xl border border-amber-300/25 bg-amber-300/5 p-3 text-sm text-amber-100 lg:col-span-full">
+          <output id={`orchard-max-${recipient.id}`} className="block">
+            {t('noteMerge.maxLimited', { count: maxNotice.limit.usedNotes, amount: formatNitoAmount(maxNotice.limit.remainingSats, { language }) })}
+          </output>
+          {!wave ? (
+            <Button type="button" variant="outline" disabled={!orchardFresh || !feeReady || sendBusy} onClick={() => void reviewMaxConsolidation()}>
+              {t('noteMerge.action')}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  ));
+
+  const sendControls = activeView === 'send' && (
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      {recipients.length < MAX_SEND_RECIPIENTS ? (
+        <Button
+          disabled={sendBusy}
+          type="button"
+          variant="outline"
+          onClick={() => {
+            const recipientId = nextRecipientIdRef.current;
+            setRecipients((current) => [
+              ...current,
+              {
+                id: recipientId,
+                address: '',
+                amount: '',
+              },
+            ]);
+            nextRecipientIdRef.current = recipientId + 1;
+            pendingRecipientFocusRef.current = recipientId;
+            invalidateSend();
+          }}
+        >
+          <Plus data-icon="inline-start" />
+          {t('send.addRecipient')}
+        </Button>
+      ) : (
+        <span />
+      )}
+      <div className="w-full max-w-sm rounded-xl border border-white/8 bg-slate-950/35 px-3 py-2.5 text-xs sm:w-auto sm:min-w-72">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <p className="font-semibold text-slate-300">
+              {t('send.networkFees')}
+            </p>
+            <p className="mt-1 text-slate-500">
+              {customFeeEnabled
+                ? `${feeRate || '—'} sats/vByte · ${t('send.customValue')}`
+                : `${quotedFee?.fallback ? t('send.fallbackFee') : t('send.automatic')} · ${quotedFee?.rate.toString() ?? '…'} sats/vByte`}
+            </p>
+          </div>
+          <Badge
+            variant="outline"
+            className="border-emerald-300/20 text-emerald-200"
+          >
+            {customFeeEnabled ? t('send.expert') : t('send.auto')}
+          </Badge>
+        </div>
+        <details className="mt-2 border-t border-white/[0.06] pt-2">
+          <summary className="cursor-pointer select-none font-semibold text-slate-500 hover:text-slate-300">
+            {t('send.advanced')}
+          </summary>
+          <label className="mt-3 flex cursor-pointer items-start gap-2 text-slate-400">
+            <input
+              checked={customFeeEnabled}
+              className="mt-0.5 size-4 accent-sky-400"
+              type="checkbox"
+              onChange={(event) => {
+                setCustomFeeEnabled(event.currentTarget.checked);
+                setFeeRate(DEFAULT_FEE_PER_VBYTE.toString());
+                invalidateSend();
+              }}
+            />
+            <span>
+              {t('send.manual')}
+              <span className="mt-1 block text-[10px] leading-4 text-amber-100/60">
+                {t('send.manualWarning')}
+              </span>
+            </span>
+          </label>
+          {customFeeEnabled ? (
+            <label className="mt-3 block font-semibold text-slate-300">
+              {t('send.customFee')}
+              <input
+                className={INPUT_CLASS}
+                value={feeRate}
+                inputMode="numeric"
+                min="1"
+                max="10000"
+                placeholder={t('send.feePlaceholder')}
+                type="number"
+                required
+                onChange={(event) => {
+                  setFeeRate(event.currentTarget.value);
+                  invalidateSend();
+                }}
+              />
+            </label>
+          ) : null}
+        </details>
+      </div>
+    </div>
+  );
+
   return (
     <div className="aurora-dashboard">
       {manualSyncCooldownOpen ? (
@@ -1521,8 +2091,9 @@ export function WalletDashboard({
           secondsRemaining={manualSyncCooldownSeconds}
         />
       ) : null}
-      {broadcastReceipt ? (
+      {broadcastReceipt && (!broadcastReceipt.orchard || showOrchard) ? (
         <TransactionBroadcastDialog
+          chain={chain}
           busy={rbfBusy}
           canAttemptRbf={canAttemptRbf}
           error={rbfError}
@@ -1549,6 +2120,9 @@ export function WalletDashboard({
               <div className="min-w-0">
                 <p className="text-sm font-black tracking-tight text-white">
                   {t(sourceLabelKey(summary))}
+                  {chain === 'testnet' ? (
+                    <span className="ml-2 text-xs text-amber-300 uppercase">{t('settings.testnet')}</span>
+                  ) : null}
                 </p>
                 <output
                   aria-live="polite"
@@ -1622,13 +2196,24 @@ export function WalletDashboard({
               {localError ?? translateNetworkError(network?.errorCode, t)}
             </div>
           ) : null}
-          {notice ? (
+          {notice && !(orchardSyncFailed && notice === t('wallet.refreshComplete')) ? (
             <div className="flex gap-3 rounded-xl border border-emerald-300/20 bg-emerald-300/[0.045] p-3 text-sm text-emerald-100">
               <ShieldCheck
                 className="mt-0.5 size-4 shrink-0"
                 aria-hidden="true"
               />
               {notice}
+            </div>
+          ) : null}
+          {showOrchard && (orchardSyncFailed || keyStatus === 'failed') ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/25 bg-slate-950/75 p-3 text-sm text-amber-100">
+              <p role="alert">{t('orchard.syncFailed')}</p>
+              <Button type="button" variant="outline" onClick={() => {
+                if (keyStatus === 'failed') setKeyAttempt(attempt => attempt + 1);
+                requestOrchardSync();
+              }}>
+                {t('scan.retry')}
+              </Button>
             </div>
           ) : null}
           {activeView === 'settings' ? (
@@ -1881,24 +2466,44 @@ export function WalletDashboard({
             </Card>
           ) : null}
 
+          {activeView === 'settings' && showOrchard ? (
+            <OrchardThreadSettings />
+          ) : null}
+
           {activeView === 'home' ? (
             <div className="aurora-home-view grid gap-5">
-              <Card className="aurora-balance-hero aurora-card-glint glass-panel relative bg-transparent py-0">
+              <Card className="aurora-balance-hero aurora-card-glint glass-panel relative bg-transparent py-0" data-chain={chain}>
                 <div className="aurora-hero-scene" aria-hidden="true">
                   <Image
                     alt=""
                     className="aurora-hero-logo"
                     height={270}
-                    src="/nito-256.png"
+                    src={WALLET_NETWORK_LOGOS[chain]}
                     width={270}
                   />
                 </div>
-                <CardContent className="aurora-balance-content relative px-7 pb-7 sm:px-10 sm:pb-10">
+                <CardContent className="aurora-balance-content relative flex flex-1 flex-col px-7 pb-7 sm:px-10 sm:pb-10">
+                  {chain === 'testnet' && (
+                    <div className="absolute right-3 top-3 z-10 flex items-center gap-1.5 sm:right-5 sm:top-5">
+                      <a
+                        className={buttonVariants({ variant: 'outline', size: 'sm' })}
+                        href="https://testnet-faucet.nito.tools/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {t('home.faucet')}
+                        <ExternalLink aria-hidden="true" data-icon="inline-end" />
+                      </a>
+                      <InfoTip label={t('home.faucetInfoLabel')} align="end">
+                        {t('home.faucetInfo')}
+                      </InfoTip>
+                    </div>
+                  )}
                   <div className="text-center">
                     <p className="text-xs font-bold uppercase tracking-[0.24em] text-sky-100/70">
-                      {t('home.totalBalance')}
+                      {t(showOrchard && !orchardBalance ? 'orchard.transparentTotal' : 'home.totalBalance')}
                     </p>
-                    <WalletBalance satoshis={snapshot.balanceSats} />
+                    <WalletBalance language={language} satoshis={toBigInt(snapshot.balanceSats) + orchardNet} />
                   </div>
 
                   <div className="mx-auto mt-7 flex max-w-xl flex-wrap justify-center gap-3">
@@ -1925,42 +2530,73 @@ export function WalletDashboard({
                     </Button>
                   </div>
 
-                  <div className="aurora-balance-stats">
-                    <div className="aurora-balance-stat">
-                      <p className="text-sm font-semibold text-slate-200">
-                        {t('home.spendable', {
-                          amount: formatNitoAmount(snapshot.spendableSats),
-                        })}
-                      </p>
+                  {homeBalance && (homeBalance.showPending || homeBalance.showImmature || pendingOrchardReceipts > ZERO_SATS) ? (
+                    <div className="aurora-balance-stats">
+                      {homeBalance.showPending ? (
+                        <div className="aurora-balance-stat">
+                          <p className="text-sm font-semibold text-slate-300">
+                            {t(showOrchard ? 'orchard.transparentPending' : 'home.pending', {
+                              amount: formatNitoAmount(snapshot.unconfirmedSats, { language }),
+                            })}
+                          </p>
+                        </div>
+                      ) : null}
+                      {homeBalance.showImmature ? (
+                        <div className="aurora-balance-stat flex-col gap-1">
+                          <p className="text-sm font-semibold text-amber-100">
+                            {t('home.immature', {
+                              amount: formatNitoAmount(
+                                snapshot.immatureCoinbaseSats,
+                                { language },
+                              ),
+                            })}
+                          </p>
+                          <p className="text-xs font-medium text-amber-200/70 tabular-nums">
+                            {t('home.immatureProgress', {
+                              confirmations: homeBalance.immatureConfirmations,
+                              required: homeBalance.requiredConfirmations,
+                              blocks: homeBalance.immatureBlocksRemaining,
+                            })}
+                          </p>
+                        </div>
+                      ) : null}
+                      {pendingOrchardReceipts > ZERO_SATS ? (
+                        <div className="aurora-balance-stat">
+                          <p className="text-sm font-semibold text-slate-300">
+                            {t('orchard.pending', { amount: formatNitoAmount(pendingOrchardReceipts, { language }) })}
+                          </p>
+                        </div>
+                      ) : null}
                     </div>
-                    {homeBalance?.showPending ? (
-                      <div className="aurora-balance-stat">
-                        <p className="text-sm font-semibold text-slate-300">
-                          {t('home.pending', {
-                            amount: formatNitoAmount(snapshot.unconfirmedSats),
-                          })}
-                        </p>
+                  ) : null}
+                  {showOrchard ? (
+                    <div className="mt-auto pt-4">
+                      <div className="space-y-3 rounded-2xl border border-sky-300/15 bg-slate-950/55 p-4 text-left text-sm">
+                        <dl className="grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <dt className="text-slate-400">{t('orchard.transparentTotal')}</dt>
+                            <dd className="mt-1 break-words font-mono font-semibold text-slate-100">
+                              {formatNitoAmount(snapshot.balanceSats, { language })} NITO
+                            </dd>
+                          </div>
+                          {orchardBalance ? (
+                            <div>
+                              <dt className="text-slate-400">{t('home.orchardBalance')}</dt>
+                              <dd className="mt-1 break-words font-mono font-semibold text-slate-100">
+                                {formatNitoAmount(orchardBalance.confirmedSats, { language })} NITO
+                              </dd>
+                            </div>
+                          ) : null}
+                        </dl>
+                        {orchardBalance && !pendingView && !orchardSyncing && (
+                          <p className="text-slate-400">{t('orchard.pendingUnavailable')}</p>
+                        )}
+                        {!orchardFresh && !orchardSyncFailed && keyStatus !== 'failed' && !orchardPaymentBusy ? (
+                          <OrchardSyncProgress percent={orchardSyncPercent} />
+                        ) : null}
                       </div>
-                    ) : null}
-                    {homeBalance?.showImmature ? (
-                      <div className="aurora-balance-stat flex-col gap-1">
-                        <p className="text-sm font-semibold text-amber-100">
-                          {t('home.immature', {
-                            amount: formatNitoAmount(
-                              snapshot.immatureCoinbaseSats,
-                            ),
-                          })}
-                        </p>
-                        <p className="text-xs font-medium text-amber-200/70 tabular-nums">
-                          {t('home.immatureProgress', {
-                            confirmations: homeBalance.immatureConfirmations,
-                            required: homeBalance.requiredConfirmations,
-                            blocks: homeBalance.immatureBlocksRemaining,
-                          })}
-                        </p>
-                      </div>
-                    ) : null}
-                  </div>
+                    </div>
+                  ) : null}
                 </CardContent>
               </Card>
 
@@ -2024,7 +2660,7 @@ export function WalletDashboard({
                           />
                           <SendMetric
                             label={t('consolidation.metricFees')}
-                            value={`${formatNitoAmount(consolidationPreview.plan.totalFeeSats)} NITO`}
+                            value={`${formatNitoAmount(consolidationPreview.plan.totalFeeSats, { language })} NITO`}
                           />
                         </div>
                         {!preparedConsolidation ? (
@@ -2121,8 +2757,17 @@ export function WalletDashboard({
             </div>
           ) : null}
 
+          {orchard && showOrchard && (activeView === 'home' && (orchardNoteCount >= 11 || wave) || activeView === 'send' && wave) ? (
+            <OrchardConsolidationPanel wallet={orchard} wave={wave} chain={chain} count={orchardNoteCount}
+              fresh={orchardFresh && feeReady && !orchardPaymentBusy && !orchardBalance?.pendingOutgoingSats}
+              draftKey={orchardDraftKey} getFee={() => ({ rate: parseFeeRate(), automatic: !customFeeEnabled })}
+              onSync={requestOrchardSync} />
+          ) : null}
           {activeView === 'utxos' ? (
             <WalletUtxoList
+              chain={chain}
+              pendingNotes={showOrchard ? pendingView?.notes : undefined}
+              orchardNotes={showOrchard ? orchardBalance?.availableNotes : undefined}
               utxos={snapshot.utxos}
               addresses={snapshot.addresses}
               blockHeight={network?.blockHeight ?? 0}
@@ -2143,30 +2788,21 @@ export function WalletDashboard({
                           {t('receive.addresses')}
                         </CardTitle>
                         <InfoTip label={t('receive.infoLabel')}>
-                          {summary.hd ? (
-                            <>
-                              {t('receive.hdInfo')}
-                              {receivePath ? (
-                                <span className="mt-2 block font-mono text-[10px] text-slate-500">
-                                  {t('receive.displayedPath', {
-                                    path: receivePath,
-                                    index:
-                                      receiveIndex === undefined
-                                        ? ''
-                                        : t('receive.indexSuffix', {
-                                            index: receiveIndex,
-                                          }),
-                                  })}
-                                </span>
-                              ) : null}
-                            </>
-                          ) : (
-                            t('receive.singleKeyFormats')
-                          )}
+                          {t(receivingOrchard
+                            ? 'orchard.receiveInfo'
+                            : summary.hd ? 'receive.hdInfo' : 'receive.singleKeyFormats')}
+                          {displayedHdAddress ? (
+                            <span className="mt-2 block font-mono text-[10px] text-slate-500">
+                              {t('receive.displayedPath', {
+                                path: displayedHdAddress.path,
+                                index: receiveIndexSuffix,
+                              })}
+                            </span>
+                          ) : null}
                         </InfoTip>
                       </div>
                     </div>
-                    {familyFor(selectedFamily).preferred ? (
+                    {!receivingOrchard && familyFor(selectedFamily).preferred ? (
                       <Badge className="bg-sky-200 text-slate-950">
                         {t('receive.recommended')}
                       </Badge>
@@ -2175,19 +2811,15 @@ export function WalletDashboard({
                 </CardHeader>
                 <CardContent className="px-5 pb-5">
                   {summary.hd ? (
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className={`grid grid-cols-2 gap-2 ${showOrchard ? 'lg:grid-cols-5' : 'sm:grid-cols-4'}`}>
                       {HD_ACCOUNT_TEMPLATES.map((family) => (
                         <button
                           key={family.key}
+                          aria-pressed={receiveFormat === family.key}
                           type="button"
-                          onClick={() => {
-                            addressOperationRef.current += 1;
-                            setIssuedAddress(undefined);
-                            setSelectedFamily(family.key);
-                            setLocalError(undefined);
-                          }}
+                          onClick={() => selectReceiveFormat(family.key)}
                           className={`group/family min-h-14 rounded-2xl border px-3 py-2 text-left text-xs font-bold transition-all duration-200 hover:-translate-y-0.5 ${
-                            selectedFamily === family.key
+                            receiveFormat === family.key
                               ? 'border-sky-300/40 bg-sky-300/12 text-sky-100'
                               : 'border-white/8 bg-slate-950/45 text-slate-400 hover:border-white/15 hover:bg-white/[0.055] hover:text-slate-200'
                           }`}
@@ -2202,6 +2834,20 @@ export function WalletDashboard({
                           ) : null}
                         </button>
                       ))}
+                      {showOrchard ? (
+                        <button
+                          aria-pressed={receivingOrchard}
+                          className={`min-h-14 rounded-2xl border px-3 py-2 text-left text-xs font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300 ${
+                            receivingOrchard
+                              ? 'border-sky-300/40 bg-sky-300/12 text-sky-100'
+                              : 'border-white/8 bg-slate-950/45 text-slate-400 hover:border-white/15 hover:text-slate-200'
+                          }`}
+                          onClick={() => selectReceiveFormat('orchard')}
+                          type="button"
+                        >
+                          {t('orchard.family')}
+                        </button>
+                      ) : null}
                     </div>
                   ) : (
                     <div className="rounded-xl border border-sky-300/20 bg-sky-300/[0.06] px-3 py-2 text-xs leading-5 text-sky-100">
@@ -2209,8 +2855,34 @@ export function WalletDashboard({
                     </div>
                   )}
 
-                  <div className="mt-5 min-h-28 rounded-3xl border border-white/8 bg-slate-950/60 p-4 sm:p-5">
-                    {addressBusy ? (
+                  <div
+                    id="wallet-receive-address-panel"
+                    tabIndex={-1}
+                    className="mt-5 min-h-28 rounded-3xl border border-white/8 bg-slate-950/60 p-4 focus-visible:ring-2 focus-visible:ring-sky-300 sm:p-5"
+                  >
+                    {receiveNeedsConfirmation ? (
+                      <div className="space-y-4">
+                        <div aria-hidden="true" className="space-y-2 py-2 blur-sm">
+                          <div className="h-3 w-5/6 max-w-96 rounded-full bg-sky-200/35" />
+                          <div className="h-3 w-2/3 max-w-64 rounded-full bg-sky-200/25" />
+                        </div>
+                        <p id="wallet-receive-orchard-notice" className="text-sm leading-6 text-slate-300">
+                          {t('receive.orchardNotice')}
+                        </p>
+                        <Button
+                          aria-describedby="wallet-receive-orchard-notice"
+                          className="h-auto min-h-10 max-w-full whitespace-normal py-2 text-left"
+                          onClick={() => {
+                            setOrchardReceiveConfirmed(true);
+                            requestAnimationFrame(() => document.getElementById('wallet-receive-address-panel')?.focus());
+                          }}
+                          type="button"
+                        >
+                          <Eye data-icon="inline-start" />
+                          {t('receive.confirmOrchardAddress')}
+                        </Button>
+                      </div>
+                    ) : receiveBusy ? (
                       <div className="flex min-h-20 items-center justify-center gap-2 text-sm text-slate-400">
                         <LoaderCircle className="size-4 animate-spin" />
                         {t('receive.deriving')}
@@ -2219,12 +2891,8 @@ export function WalletDashboard({
                       <div className="grid items-center gap-4 sm:grid-cols-[minmax(0,1fr)_10rem]">
                         <div>
                           <p className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-400">
-                            {familyFor(selectedFamily).label}
-                            {receiveIndex !== undefined
-                              ? t('receive.indexSuffix', {
-                                  index: receiveIndex,
-                                })
-                              : null}
+                            {receiveLabel}
+                            {receiveIndexSuffix}
                           </p>
                           <p className="break-all font-mono text-sm leading-6 text-sky-100">
                             {receiveAddress}
@@ -2247,45 +2915,49 @@ export function WalletDashboard({
                           <path d={receiveQr.path} fill="#020617" />
                         </svg>
                       </div>
+                    ) : receivingOrchard && !orchardFresh && !orchardSyncFailed && keyStatus !== 'failed' ? (
+                      <div className="flex min-h-20 items-center justify-center text-sm">
+                        <OrchardSyncProgress percent={orchardSyncPercent} showSpinner />
+                      </div>
                     ) : (
                       <p className="flex min-h-20 items-center justify-center text-sm text-slate-500">
-                        {t('receive.syncRequired')}
+                        {t(receivingOrchard ? 'orchard.receiveUnavailable' : 'receive.syncRequired')}
                       </p>
                     )}
                   </div>
 
-                  <div className="mt-4 flex flex-wrap gap-2">
-                    <Button
-                      disabled={!receiveAddress || addressBusy}
-                      onClick={() => void copyReceiveAddress()}
-                    >
-                      <Copy data-icon="inline-start" />
-                      {t('common.copy')}
-                    </Button>
-                    {summary.hd ? (
-                      <Button
-                        variant="outline"
-                        disabled={
-                          !snapshot ||
-                          addressBusy ||
-                          network?.status !== 'ready'
-                        }
-                        onClick={() => void reserveNewAddress()}
-                      >
-                        {addressBusy ? (
-                          <LoaderCircle
-                            className="animate-spin"
-                            data-icon="inline-start"
-                          />
-                        ) : (
-                          <RefreshCw data-icon="inline-start" />
-                        )}
-                        {t('receive.newAddress', {
-                          family: familyFor(selectedFamily).label,
-                        })}
-                      </Button>
-                    ) : null}
-                  </div>
+                  {showReceiveAddress ? (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <AddressCopyButton
+                        key={receiveAddress}
+                        address={receiveAddress}
+                        disabled={receiveBusy}
+                        onError={setLocalError}
+                      />
+                      {summary.hd ? (
+                        <Button
+                          variant="outline"
+                          disabled={
+                            !snapshot ||
+                            receiveBusy ||
+                            network?.status !== 'ready' ||
+                            (receivingOrchard && !orchardFresh)
+                          }
+                          onClick={() => void (receivingOrchard ? issueOrchardAddress() : reserveNewAddress())}
+                        >
+                          {receiveBusy ? (
+                            <LoaderCircle
+                              className="animate-spin"
+                              data-icon="inline-start"
+                            />
+                          ) : (
+                            <RefreshCw data-icon="inline-start" />
+                          )}
+                          {t('receive.newAddress', { family: receiveLabel })}
+                        </Button>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </CardContent>
               </Card>
             </div>
@@ -2359,7 +3031,62 @@ export function WalletDashboard({
             </Card>
           ) : null}
 
-          {activeView === 'send' ? (
+          {activeView === 'send' && hasOrchardFunds ? (
+            <div className="glass-panel flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3">
+              <label className="text-sm font-semibold text-slate-200" htmlFor="wallet-send-source">
+                {t('orchard.sendSource')}
+              </label>
+              <select
+                className="min-h-11 w-full rounded-xl border border-white/10 bg-[#050d1a] px-3 text-sm text-slate-100 focus-visible:ring-4 focus-visible:ring-sky-300/20 sm:w-auto"
+                disabled={sendBusy || orchardPaymentBusy}
+                id="wallet-send-source"
+                onChange={(event) => {
+                  const source = event.currentTarget.value;
+                  if (source !== 'orchard' && source !== 'transparent') return;
+                  invalidateSend();
+                  setSendSource(source);
+                }}
+                value={sendSource}
+              >
+                <option value="transparent">{t('orchard.transparentSource')}</option>
+                <option value="orchard">{t('orchard.privateSource')}</option>
+              </select>
+            </div>
+          ) : null}
+          {activeView === 'send' && orchard && (!transparentSendSelected || showOrchardReceipt) ? (
+            <OrchardSend
+              confirmedSats={orchardBalance?.confirmedSats}
+              calculatingMax={sendBusy}
+              error={transparentSendSelected ? undefined : sendError}
+              setError={setSendError}
+              fresh={orchardFresh}
+              recipients={recipients}
+              draftKey={orchardDraftKey}
+              feeReady={feeReady}
+              getFee={() => ({
+                rate: parseFeeRate(),
+                automatic: !customFeeEnabled,
+              })}
+              onSent={(txid) => {
+                if (!transparentSendSelected) clearRecipients();
+                setSendSource('transparent');
+                setActiveView('home');
+                setBroadcastReceipt({ txid, orchard: true, watchAddresses: [] });
+              }}
+              onTrack={orchardBalance?.pendingReceipt && (() => {
+                const receipt = orchardBalance.pendingReceipt;
+                if (receipt) setBroadcastReceipt({ ...receipt, orchard: true, watchAddresses: [] });
+              })}
+              onBroadcast={requestOrchardSync}
+              onBusyChange={setOrchardPaymentBusy}
+              pendingOutgoing={Boolean(orchardBalance?.pendingOutgoingSats || wave?.running)}
+              retryablePayment={orchardBalance?.retryablePayment}
+              wallet={orchard}
+            >
+              {transparentSendSelected ? null : <>{recipientFields}{sendControls}</>}
+            </OrchardSend>
+          ) : null}
+          {activeView === 'send' && transparentSendSelected ? (
             <Card className="glass-panel border-amber-300/15 bg-transparent py-0">
               <CardHeader className="px-5 pt-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2367,23 +3094,20 @@ export function WalletDashboard({
                     <p className="text-xs font-bold uppercase tracking-[0.14em] text-amber-200">
                       {t('nav.send')}
                     </p>
-                    <div className="mt-2 flex items-center gap-2">
-                      <CardTitle className="text-lg text-white">
-                        {t('send.title')}
-                      </CardTitle>
-                      <InfoTip label={t('send.infoLabel')}>
-                        {t('send.infoBody')}
-                      </InfoTip>
+                    <CardTitle className="mt-2 text-lg text-white">
+                      {t('send.title')}
+                    </CardTitle>
+                  </div>
+                  {transparentSendSelected && (
+                    <div className="rounded-2xl border border-emerald-300/15 bg-emerald-300/[0.045] px-4 py-2.5 text-right">
+                      <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-emerald-200/70">
+                        {t('send.spendableBalance')}
+                      </p>
+                      <p className="mt-1 font-mono text-sm font-bold text-emerald-100">
+                        {formatNitoAmount(snapshot.spendableSats, { language })} NITO
+                      </p>
                     </div>
-                  </div>
-                  <div className="rounded-2xl border border-emerald-300/15 bg-emerald-300/[0.045] px-4 py-2.5 text-right">
-                    <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-emerald-200/70">
-                      {t('send.spendableBalance')}
-                    </p>
-                    <p className="mt-1 font-mono text-sm font-bold text-emerald-100">
-                      {formatNitoAmount(snapshot.spendableSats)} NITO
-                    </p>
-                  </div>
+                  )}
                 </div>
               </CardHeader>
               <CardContent className="px-5 pb-5">
@@ -2394,185 +3118,14 @@ export function WalletDashboard({
                     void previewSend();
                   }}
                 >
-                  {recipients.map((recipient, index) => (
-                    <div
-                      key={recipient.id}
-                      className="grid gap-3 rounded-2xl border border-white/8 bg-slate-950/45 p-3.5 lg:grid-cols-[minmax(0,1fr)_14rem_auto]"
-                    >
-                      <label className="text-xs font-semibold text-slate-300">
-                        {t('send.recipient', { index: index + 1 })}
-                        <input
-                          className={INPUT_CLASS}
-                          value={recipient.address}
-                          ref={(element) => {
-                            if (element) {
-                              recipientAddressRefs.current[recipient.id] =
-                                element;
-                            } else {
-                              delete recipientAddressRefs.current[recipient.id];
-                            }
-                          }}
-                          spellCheck={false}
-                          autoComplete="off"
-                          placeholder={t('send.addressPlaceholder')}
-                          required
-                          onChange={(event) =>
-                            updateRecipient(
-                              recipient.id,
-                              'address',
-                              event.currentTarget.value,
-                            )
-                          }
-                        />
-                      </label>
-                      <label className="text-xs font-semibold text-slate-300">
-                        {t('send.amount')}
-                        <div className="relative">
-                          <input
-                            className={`${INPUT_CLASS} pr-16 font-mono`}
-                            value={recipient.amount}
-                            inputMode="decimal"
-                            placeholder={t('send.amountPlaceholder')}
-                            required
-                            onChange={(event) =>
-                              updateRecipient(
-                                recipient.id,
-                                'amount',
-                                event.currentTarget.value,
-                              )
-                            }
-                          />
-                          <button
-                            type="button"
-                            aria-label={`${t('send.max')} · ${t('send.recipient', { index: index + 1 })}`}
-                            className="absolute right-2 top-1/2 mt-1 min-h-8 min-w-10 -translate-y-1/2 rounded-md px-2 py-1 text-[10px] font-bold text-sky-200 hover:bg-sky-300/10 disabled:cursor-not-allowed disabled:opacity-40"
-                            disabled={
-                              !feeReady || sendBusy || snapshot.spendableSats === 0
-                            }
-                            onClick={() => void applyMax(index)}
-                          >
-                            {t('send.max')}
-                          </button>
-                        </div>
-                      </label>
-                      <div className="flex items-end justify-end">
-                        <Button
-                          aria-label={t('send.removeRecipient', {
-                            index: index + 1,
-                          })}
-                          disabled={recipients.length === 1 || sendBusy}
-                          size="icon"
-                          type="button"
-                          variant="ghost"
-                          onClick={() => {
-                            setRecipients((current) =>
-                              current.filter(
-                                (candidate) => candidate.id !== recipient.id,
-                              ),
-                            );
-                            invalidateSend();
-                          }}
-                        >
-                          <Trash2 aria-hidden="true" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
+                  {recipientFields}
 
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    {recipients.length < MAX_SEND_RECIPIENTS ? (
-                      <Button
-                        disabled={sendBusy}
-                        type="button"
-                        variant="outline"
-                        onClick={() => {
-                          const recipientId = nextRecipientIdRef.current;
-                          setRecipients((current) => [
-                            ...current,
-                            {
-                              id: recipientId,
-                              address: '',
-                              amount: '',
-                            },
-                          ]);
-                          nextRecipientIdRef.current = recipientId + 1;
-                          pendingRecipientFocusRef.current = recipientId;
-                          invalidateSend();
-                        }}
-                      >
-                        <Plus data-icon="inline-start" />
-                        {t('send.addRecipient')}
-                      </Button>
-                    ) : (
-                      <span />
-                    )}
-                    <div className="w-full max-w-sm rounded-xl border border-white/8 bg-slate-950/35 px-3 py-2.5 text-xs sm:w-auto sm:min-w-72">
-                      <div className="flex items-center justify-between gap-4">
-                        <div>
-                          <p className="font-semibold text-slate-300">
-                            {t('send.networkFees')}
-                          </p>
-                          <p className="mt-1 text-slate-500">
-                            {customFeeEnabled
-                              ? `${feeRate || '—'} sats/vByte · ${t('send.customValue')}`
-                              : `${quotedFee?.fallback ? t('send.fallbackFee') : t('send.automatic')} · ${quotedFee?.rate.toString() ?? '…'} sats/vByte`}
-                          </p>
-                        </div>
-                        <Badge
-                          variant="outline"
-                          className="border-emerald-300/20 text-emerald-200"
-                        >
-                          {customFeeEnabled ? t('send.expert') : t('send.auto')}
-                        </Badge>
-                      </div>
-                      <details className="mt-2 border-t border-white/[0.06] pt-2">
-                        <summary className="cursor-pointer select-none font-semibold text-slate-500 hover:text-slate-300">
-                          {t('send.advanced')}
-                        </summary>
-                        <label className="mt-3 flex cursor-pointer items-start gap-2 text-slate-400">
-                          <input
-                            checked={customFeeEnabled}
-                            className="mt-0.5 size-4 accent-sky-400"
-                            type="checkbox"
-                            onChange={(event) => {
-                              setCustomFeeEnabled(event.currentTarget.checked);
-                              setFeeRate(DEFAULT_FEE_PER_VBYTE.toString());
-                              invalidateSend();
-                            }}
-                          />
-                          <span>
-                            {t('send.manual')}
-                            <span className="mt-1 block text-[10px] leading-4 text-amber-100/60">
-                              {t('send.manualWarning')}
-                            </span>
-                          </span>
-                        </label>
-                        {customFeeEnabled ? (
-                          <label className="mt-3 block font-semibold text-slate-300">
-                            {t('send.customFee')}
-                            <input
-                              className={INPUT_CLASS}
-                              value={feeRate}
-                              inputMode="numeric"
-                              min="1"
-                              max="10000"
-                              placeholder={t('send.feePlaceholder')}
-                              type="number"
-                              required
-                              onChange={(event) => {
-                                setFeeRate(event.currentTarget.value);
-                                invalidateSend();
-                              }}
-                            />
-                          </label>
-                        ) : null}
-                      </details>
-                    </div>
-                  </div>
+                  {sendControls}
 
                   <Button
                     ref={sendPreviewButtonRef}
                     disabled={
+                      !transparentSendSelected ||
                       sendBusy ||
                       network?.status !== 'ready' ||
                       !feeReady ||
@@ -2612,11 +3165,11 @@ export function WalletDashboard({
                       />
                       <SendMetric
                         label={t('send.metricAmount')}
-                        value={`${formatNitoAmount(sendPreview.estimate.amountSats)} NITO`}
+                        value={`${formatNitoAmount(sendPreview.estimate.amountSats, { language })} NITO`}
                       />
                       <SendMetric
                         label={t('send.metricFee')}
-                        value={`${formatNitoAmount(sendPreview.estimate.feeSats)} NITO · ${sendPreview.feePerVbyte.toString()} sats/vByte`}
+                        value={`${formatNitoAmount(sendPreview.estimate.feeSats, { language })} NITO · ${sendPreview.feePerVbyte.toString()} sats/vByte`}
                       />
                       <SendMetric
                         label={t('send.metricInputsOutputs', {
@@ -2653,6 +3206,12 @@ export function WalletDashboard({
                     <p className="text-sm font-bold text-emerald-100">
                       {t('send.signedTitle')}
                     </p>
+                    {hasOrchardFunds ? (
+                      <dl className="mt-2 flex flex-wrap gap-x-2 text-sm">
+                        <dt className="text-slate-400">{t('orchard.sendSource')}</dt>
+                        <dd className="font-semibold text-emerald-100">{t('orchard.transparentSource')}</dd>
+                      </dl>
+                    ) : null}
                     <p className="mt-2 break-all font-mono text-xs text-slate-400">
                       {preparedSend.txid}
                     </p>
@@ -2660,7 +3219,7 @@ export function WalletDashboard({
                       {t('send.signedSummary', {
                         inputs: preparedSend.inputCount,
                         outputs: preparedSend.outputCount,
-                        fee: formatNitoAmount(preparedSend.feeSats),
+                        fee: formatNitoAmount(preparedSend.feeSats, { language }),
                       })}
                     </p>
                     <div className="mt-4 flex flex-wrap gap-2">
@@ -2824,7 +3383,53 @@ export function WalletDashboard({
   );
 }
 
+function AddressCopyButton({
+  address,
+  disabled,
+  onError,
+}: {
+  address?: string;
+  disabled: boolean;
+  onError: (error: string | undefined) => void;
+}) {
+  const { t } = useI18n();
+  const attempt = useRef(0);
+  const [copied, setCopied] = useState<number>();
+  useAutoDismiss(copied, setCopied, 2000);
+  useEffect(() => () => { attempt.current += 1; }, []);
+
+  async function copy() {
+    if (!address) return;
+    const current = ++attempt.current;
+    try {
+      await navigator.clipboard.writeText(address);
+      if (current !== attempt.current) return;
+      setCopied(current);
+      onError(undefined);
+    } catch (error) {
+      if (current !== attempt.current) return;
+      setCopied(undefined);
+      onError(translateWalletError(error, t, 'copy'));
+    }
+  }
+
+  const Icon = copied ? CheckCircle2 : Copy;
+  return (
+    <Button
+      data-copied={copied !== undefined}
+      className="motion-safe:data-[copied=true]:animate-[address-copy-press_180ms_ease-out] motion-reduce:scale-none! motion-reduce:translate-none! motion-reduce:[&_svg]:scale-none!"
+      disabled={!address || disabled}
+      onClick={copy}
+      type="button"
+    >
+      <Icon aria-hidden="true" data-icon="inline-start" />
+      <span aria-live="polite" aria-atomic="true">{t(copied ? 'common.copied' : 'common.copy')}</span>
+    </Button>
+  );
+}
+
 function TransactionBroadcastDialog({
+  chain,
   busy,
   canAttemptRbf,
   error,
@@ -2837,6 +3442,7 @@ function TransactionBroadcastDialog({
   quote,
   receipt,
 }: {
+  chain: NitoNetwork;
   busy: boolean;
   canAttemptRbf: boolean;
   error?: string;
@@ -2846,17 +3452,16 @@ function TransactionBroadcastDialog({
   onClose: () => void;
   onConfirmRbf: () => void;
   onPrepareRbf: () => void;
-  quote?: TransparentRbfCancellationQuote;
+  quote?: Pick<TransparentRbfCancellationQuote, 'feeSats' | 'originalFeeSats'> | OrchardCancellationQuote;
   receipt: BroadcastReceipt;
 }) {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const isReplacement = Boolean(receipt.replacementOf);
   const replacementFailed = Boolean(isReplacement && originalIsConfirmed);
   const displayedTxid = replacementFailed
     ? receipt.replacementOf!
     : receipt.txid;
-  const explorerUrl = nitoTransactionExplorerUrl(displayedTxid);
   const trackingComplete = isConfirmed || replacementFailed;
   const progressValue = trackingComplete ? 100 : 67;
   const progressWidth = trackingComplete ? 'w-full' : 'w-2/3';
@@ -2939,7 +3544,7 @@ function TransactionBroadcastDialog({
             </p>
             <a
               className="mt-2 flex items-start gap-2 break-all font-mono text-xs leading-5 text-sky-300 underline decoration-sky-300/30 underline-offset-4 transition hover:text-sky-200 hover:decoration-sky-200 focus-visible:rounded-md focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-sky-300/15"
-              href={explorerUrl}
+              href={nitoTransactionExplorerUrl(displayedTxid, chain)}
               rel="noopener noreferrer"
               target="_blank"
             >
@@ -2995,7 +3600,7 @@ function TransactionBroadcastDialog({
             </output>
           ) : null}
 
-          {quote ? (
+          {quote && !trackingComplete ? (
             <div className="rounded-2xl border border-amber-300/20 bg-amber-300/[0.04] p-4">
               <p className="font-bold text-amber-100">
                 {t('transaction.rbfConfirmTitle')}
@@ -3006,17 +3611,17 @@ function TransactionBroadcastDialog({
               <div className="mt-4 grid grid-cols-2 gap-3">
                 <SendMetric
                   label={t('transaction.originalFee')}
-                  value={`${formatNitoAmount(quote.originalFeeSats)} NITO`}
+                  value={`${formatNitoAmount(quote.originalFeeSats, { language })} NITO`}
                 />
                 <SendMetric
                   label={t('transaction.replacementFee')}
-                  value={`${formatNitoAmount(quote.feeSats)} NITO`}
+                  value={`${formatNitoAmount(quote.feeSats, { language })} NITO`}
                 />
               </div>
               <div className="mt-4 flex flex-col gap-2 sm:flex-row">
                 <Button
                   className="border border-red-300/20 bg-red-500 text-white hover:bg-red-400"
-                  disabled={busy}
+                  disabled={busy || !canAttemptRbf}
                   type="button"
                   onClick={onConfirmRbf}
                 >
@@ -3153,13 +3758,41 @@ function ManualSyncCooldownDialog({
   );
 }
 
+function OrchardSyncProgress({ percent, showSpinner = false }: { percent?: number; showSpinner?: boolean }) {
+  const { t, language } = useI18n();
+  const label = t('orchard.syncing');
+  return (
+    <div className="w-full space-y-2 text-sky-200">
+      <div className="flex items-center justify-between gap-3">
+        <output className="flex items-center gap-2">
+          {showSpinner && <LoaderCircle aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />}
+          {label}
+        </output>
+        {percent !== undefined && (
+          <span aria-hidden="true" className="shrink-0 font-mono text-xs tabular-nums">
+            {new Intl.NumberFormat(language, { style: 'percent' }).format(percent / 100)}
+          </span>
+        )}
+      </div>
+      <progress
+        aria-label={label}
+        className={`wallet-scan-progress orchard-sync-progress block h-1.5 w-full appearance-none overflow-hidden rounded-full ${percent === undefined ? 'orchard-progress-active' : ''}`}
+        max={100}
+        value={percent}
+      />
+    </div>
+  );
+}
+
 function WalletScanGate({
+  chain,
   error,
   network,
   onExit,
   onRetry,
   singleKey,
 }: {
+  chain: NitoNetwork;
   error?: string;
   network?: WalletNetworkState;
   onExit: () => void | Promise<void>;
@@ -3167,42 +3800,29 @@ function WalletScanGate({
   singleKey: boolean;
 }) {
   const { t } = useI18n();
-  const completed = network?.progress?.completedAddresses ?? 0;
-  const scheduled = network?.progress?.scheduledAddresses ?? 0;
-  const percent =
-    scheduled > 0 ? Math.min(99, Math.round((completed / scheduled) * 100)) : 0;
+  const percent = network?.syncPercent;
   const failed =
     network?.status === 'error' ||
     network?.status === 'stale' ||
     Boolean(error);
+  const phase = networkLabel(network, t);
   return (
-    <div className="flex min-h-[calc(100dvh-8rem)] items-center justify-center py-10">
-      <div className="w-full max-w-md text-center">
-        <Image
-          alt="NITO"
-          className={`aurora-brand-logo mx-auto size-24 ${failed ? 'opacity-70 grayscale-[0.2]' : 'aurora-scan-logo'}`}
-          height={80}
-          src="/nito-256.png"
-          width={80}
-        />
-        <h2 className="mt-6 text-xl font-bold tracking-tight text-white">
-          {failed ? t('scan.failedTitle') : t('scan.title')}
-        </h2>
+    <WalletSyncFrame chain={chain} failed={failed} title={t(failed ? 'scan.failedTitle' : 'scan.title')}>
         {failed || singleKey ? (
           <p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-slate-500">
             {failed ? t('scan.failedBody') : t('scan.singleKeyBody')}
           </p>
         ) : null}
 
-        <div className="mt-7 overflow-hidden rounded-full bg-white/[0.07]">
-          <div
-            className={`h-1.5 rounded-full transition-[width] duration-500 ${failed ? 'bg-red-400' : 'bg-[#2f81f7]'}`}
-            style={{ width: `${failed ? 100 : Math.max(4, percent)}%` }}
-          />
-        </div>
-        <div className="mt-3 text-center text-[11px] text-slate-600">
-          <span>{networkLabel(network, t)}</span>
-        </div>
+        <progress
+          aria-hidden={failed || undefined}
+          aria-label={phase}
+          className="wallet-scan-progress mt-7 block h-1.5 w-full appearance-none overflow-hidden rounded-full"
+          data-failed={failed || undefined}
+          max={100}
+          value={failed ? 100 : percent}
+        />
+        <output className="mt-3 block text-center text-xs text-slate-300">{phase}</output>
 
         {error ? (
           <div
@@ -3224,8 +3844,7 @@ function WalletScanGate({
             </Button>
           </div>
         ) : null}
-      </div>
-    </div>
+    </WalletSyncFrame>
   );
 }
 

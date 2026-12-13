@@ -1,11 +1,15 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 import * as btc from '@scure/btc-signer';
 import { beforeAll, describe, expect, it } from 'vitest';
 
+import { encodeOrchardAddress } from '../crypto/orchardAddress';
 import type { DerivedAddress, PrivateKeyInfo } from '../crypto/workerProtocol';
 import { HD_ACCOUNT_TEMPLATES } from '../domain/wallet-policy';
+import { encodeWalletAddressForNetwork, scriptPubKeyForNitoAddress } from '../network/electrum';
 import { changeAccountForWallet } from './changePolicy';
 import { HdAddressManager } from './addressManager';
 import {
@@ -131,6 +135,69 @@ describe('transparent send selection', () => {
     };
   };
 
+  it('signs Testnet outputs locally and rejects Mainnet recipients on that network', async () => {
+    const asTestnet = (address: DerivedAddress) =>
+      encodeWalletAddressForNetwork(address.address, address.scriptHex, 'testnet');
+    for (const entry of [external, legacy, p2shHistorical, taprootInternal]) {
+      expect(scriptPubKeyForNitoAddress(asTestnet(entry), 'testnet')).toEqual(
+        hexBytes(entry.scriptHex),
+      );
+    }
+    const snapshot = makeSnapshot();
+    snapshot.network = 'testnet';
+    snapshot.addresses[0]!.address = asTestnet(external);
+    snapshot.addresses[1]!.address = asTestnet(internal);
+    snapshot.utxos[0]!.address = asTestnet(external);
+    const amountSats = BigInt(5_000_000);
+    const options = { snapshot, changeAddress: asTestnet(internal) };
+    await expect(estimateTransparentMultiSend({
+      ...options,
+      outputs: [{ address: recipient.address, amountSats }],
+    })).rejects.toMatchObject({ code: 'recipient-address-invalid' });
+    const signed = await buildTransparentMultiSend({
+      ...options,
+      outputs: [{ address: asTestnet(recipient), amountSats }],
+      sessionId: 'testnet-signing-test',
+      signPsbt: async (_id, psbtBase64, signers) =>
+        wasm.invoke('signPsbt', { mnemonic: MNEMONIC, psbtBase64, signers }),
+    });
+    expect(signed.walletOutputs[0]?.address).toBe(asTestnet(internal));
+    expect(signed.feeSats).toBeGreaterThan(0);
+  });
+
+  it('funds Bech32x and mixed recipients from transparent UTXOs and reserves the actual fee for MAX', async () => {
+    const asTestnet = (address: DerivedAddress) =>
+      encodeWalletAddressForNetwork(address.address, address.scriptHex, 'testnet');
+    const snapshot = makeSnapshot();
+    snapshot.network = 'testnet';
+    snapshot.addresses[0]!.address = asTestnet(external);
+    snapshot.addresses[1]!.address = asTestnet(internal);
+    snapshot.utxos[0]!.address = asTestnet(external);
+    const { rawAddressHex } = wasm.invoke<{ rawAddressHex: string }>('deriveOrchardAddress', {
+      mnemonic: MNEMONIC, index: 0, internal: false,
+    });
+    const address = encodeOrchardAddress(rawAddressHex, 'testnet');
+    const opts = { snapshot, orchardHeight: 0, changeAddress: asTestnet(internal) };
+    const outputs = [{ address, amountSats: BigInt(100_000) },
+      { address: asTestnet(recipient), amountSats: BigInt(50_000) }];
+    const mainAddress = encodeOrchardAddress(rawAddressHex, 'mainnet');
+    const main = { snapshot: makeSnapshot(), changeAddress: internal.address, outputs: [{ address: mainAddress, amountSats: BigInt(100_000) }] };
+    for (const orchardHeight of [undefined, 1_165_431, 1_165_432]) {
+      await expect(estimateTransparentMultiSend({ ...main, orchardHeight })).rejects.toMatchObject({ code: 'recipient-address-invalid' });
+      await expect(calculateMaxTransparentSendAmount({ ...main, orchardHeight, targetIndex: 0 })).rejects.toMatchObject({ code: 'recipient-address-invalid' });
+    }
+    await expect(estimateTransparentMultiSend({ ...main, orchardHeight: 1_165_433 })).resolves.toMatchObject({ fitsAvailable: true });
+    const estimate = await estimateTransparentMultiSend({ ...opts, outputs });
+    expect(estimate).toMatchObject({ inputCount: 1, outputCount: 3, feeSats: 14_000, changeUsed: true });
+    const max = await calculateMaxTransparentSendAmount({ ...opts, toAddress: address });
+    expect(max).toMatchObject({ amountSats: BigInt(99_986_000), feeSats: 14_000, changeUsed: false });
+    expect(changeAccountForWallet([address], { hd: true, primaryAddresses: [] }, 'testnet')).toBe('taproot');
+    await expect(estimateTransparentMultiSend({ ...opts, outputs: [{ ...outputs[0]!, address: address.slice(0, -1) }] }))
+      .rejects.toMatchObject({ code: 'recipient-address-invalid' });
+    await expect(estimateTransparentMultiSend({ snapshot: makeSnapshot(), outputs: [outputs[0]!] }))
+      .rejects.toMatchObject({ code: 'recipient-address-invalid' });
+  });
+
   it.each([false, true])(
     'uses 0.1 instead of a large UTXO for a 0.09 payment (reverse order: %s)',
     async (reverse) => {
@@ -226,6 +293,84 @@ describe('transparent send selection', () => {
     snapshot.balanceSats = snapshot.spendableSats;
     return snapshot;
   };
+
+  it('draws 32 bytes per Taproot input and rejects the whole PSBT if the second draw fails', async () => {
+    const draws: number[] = [];
+    const signer = await instantiateNitoWasmCrypto(
+      await readFile(resolve('public/wasm/nito_wallet_crypto_web.wasm')),
+      (target) => {
+        draws.push(target.length);
+        if (draws.length === 2) throw new Error('Entropy unavailable');
+        target.fill(draws.length);
+      },
+    );
+    const snapshot = selectionSnapshot(
+      [1_000_000, 1_000_000, 1_000_000],
+      [external, taprootInternal, taprootInternal],
+    );
+    const sign = () => buildTransparentSend({
+      sessionId: 'mixed-signature-entropy',
+      snapshot,
+      toAddress: recipient.address,
+      changeAddress: internal.address,
+      amountSats: BigInt(2_500_000),
+      signPsbt: async (_id, psbtBase64, signers) =>
+        signer.invoke('signPsbt', { mnemonic: MNEMONIC, psbtBase64, signers }),
+    });
+
+    await expect(sign()).rejects.toMatchObject({
+      code: 'signature-invalid',
+      detail: { code: 'ENTROPY_UNAVAILABLE' },
+    });
+    expect(draws).toEqual([32, 32]);
+    const first = btc.Transaction.fromRaw(hexBytes((await sign()).hex));
+    const second = btc.Transaction.fromRaw(hexBytes((await sign()).hex));
+    expect(draws).toEqual([32, 32, 32, 32, 32, 32]);
+    expect(first.id).toBe(second.id);
+    expect(first.inputsLength).toBe(3);
+    for (let index = 0; index < first.inputsLength; index++) {
+      const witness = first.getInput(index).finalScriptWitness!;
+      const repeated = second.getInput(index).finalScriptWitness!;
+      // P2WPKH signs deterministically with RFC6979. Each Taproot signature uses new aux_rand.
+      if (witness.length === 2) expect(repeated).toEqual(witness);
+      else expect(repeated).not.toEqual(witness);
+    }
+  });
+
+  it('authenticates a legacy output of a private parent for MAX, preview and signing', async () => {
+    const snapshot = selectionSnapshot([200_200_000_000], [legacy]);
+    const amountLe = new Uint8Array(8);
+    new DataView(amountLe.buffer).setBigUint64(0, BigInt(snapshot.spendableSats), true);
+    const output = bytesToHex(amountLe) + '19' + legacy.scriptHex;
+    const effects = '0100000003' + '00'.repeat(40) + '01' + '01' + '00'.repeat(128) + '20' + '00'.repeat(32) +
+      'fd4402' + '00'.repeat(580) + '50' + '00'.repeat(80);
+    const base = '0001' + output + effects;
+    const proof = '030000000002' + base + '00000000';
+    const txid = bytesToHex(sha256(sha256(hexBytes(proof))).reverse());
+    const rawTx = '030000000006' + base + '0140' + '00'.repeat(64) + '0100' + '40' + '00'.repeat(64) + '00000000';
+    Object.assign(snapshot.utxos[0]!, { txid, rawTx });
+    const options = { snapshot, changeAddress: internal.address };
+    const max = await calculateMaxTransparentSendAmount({ ...options, toAddress: recipient.address });
+    const outputs = [{ address: recipient.address, amountSats: max.amountSats }];
+    const preview = await estimateTransparentMultiSend({ ...options, outputs });
+    const payment = await buildTransparentMultiSend({
+      ...options, outputs, sessionId: 'funded-from-private',
+      signPsbt: async (_id, psbtBase64, signers) => {
+        expect(signers[0]!.privateParent).toBe(proof);
+        for (const privateParent of [undefined, proof.slice(0, -2) + '01']) {
+          expect(() => wasm.invoke('signPsbt', {
+            mnemonic: MNEMONIC, psbtBase64, signers: [{ ...signers[0], privateParent }],
+          })).toThrow();
+        }
+        return wasm.invoke('signPsbt', { mnemonic: MNEMONIC, psbtBase64, signers });
+      },
+    });
+    expect(payment.feeSats).toBe(preview.feeSats);
+    expect(max.amountSats + BigInt(payment.feeSats)).toBe(BigInt(snapshot.spendableSats));
+    snapshot.utxos[0]!.valueSats++;
+    await expect(calculateMaxTransparentSendAmount({ ...options, toAddress: recipient.address }))
+      .rejects.toMatchObject({ code: 'legacy-signing-data-unavailable' });
+  });
 
   const signSelection = async (
     snapshot: TransparentWalletSnapshot,

@@ -10,24 +10,12 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { orchardProofSource } from './orchard-proof-source.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const crateRoot = join(projectRoot, 'native', 'nito-wallet-crypto-web');
 const manifestPath = join(crateRoot, 'Cargo.toml');
-const wasmSource = join(
-  crateRoot,
-  'target',
-  'wasm32-unknown-unknown',
-  'release',
-  'nito_wallet_crypto_web.wasm',
-);
 const wasmOutputDirectory = join(projectRoot, 'public', 'wasm');
-const wasmOutput = join(wasmOutputDirectory, 'nito_wallet_crypto_web.wasm');
-const checksumOutput = `${wasmOutput}.sha256`;
-const wasmChecksumPath = join(
-  crateRoot,
-  'wasm-checksum.json',
-);
 
 function executableWorks(candidate) {
   if (!candidate || !existsSync(candidate)) return false;
@@ -104,28 +92,39 @@ if (process.platform === 'win32') {
   buildEnvironment.CC_wasm32_unknown_unknown = clang;
 }
 
-execFileSync(
-  'cargo',
-  [
-    'build',
-    '--manifest-path',
-    manifestPath,
-    '--target',
-    'wasm32-unknown-unknown',
-    '--release',
-    '--locked',
-  ],
-  { cwd: projectRoot, env: buildEnvironment, stdio: 'inherit' },
-);
-
-mkdirSync(wasmOutputDirectory, { recursive: true });
-copyFileSync(wasmSource, wasmOutput);
-const checksum = createHash('sha256').update(readFileSync(wasmOutput)).digest('hex');
-const reviewedChecksum = JSON.parse(readFileSync(wasmChecksumPath, 'utf8'));
-if (reviewedChecksum.schemaVersion !== 1 || reviewedChecksum.sha256 !== checksum) {
-  throw new Error(
-    `WASM output drifted from the reviewed checksum (${checksum}). Review the native diff and update native/nito-wallet-crypto-web/wasm-checksum.json explicitly.`,
-  );
+function build(target, profile, name, environment, toolchain = []) {
+  const proofCrate = orchardProofSource(crateRoot, target === 'wasm32-wasip1-threads');
+  // Rust includes dependency paths in panic locations. The instrumented copy
+  // must have the same source name in every checkout, including paths with spaces.
+  const rustFlags = environment.CARGO_ENCODED_RUSTFLAGS
+    ? environment.CARGO_ENCODED_RUSTFLAGS.split('\x1f')
+    : (environment.RUSTFLAGS ?? '').split(/\s+/u).filter(Boolean);
+  const compilerEnvironment = { ...environment, CARGO_ENCODED_RUSTFLAGS: [
+    ...rustFlags, `--remap-path-prefix=${proofCrate}=/nito/orchard`,
+  ].join('\x1f') };
+  execFileSync('cargo', [
+    ...toolchain, 'build', '--manifest-path', manifestPath, '--target', target,
+    '--profile', profile, '--locked', '--features', 'proof-progress',
+    '--config', `paths=[${JSON.stringify(proofCrate)}]`,
+  ], { cwd: projectRoot, env: compilerEnvironment, stdio: 'inherit' });
+  const source = join(crateRoot, 'target', target, profile, 'nito_wallet_crypto_web.wasm');
+  const checksum = createHash('sha256').update(readFileSync(source)).digest('hex');
+  const baseline = JSON.parse(readFileSync(join(crateRoot, 'wasm-checksum.json'), 'utf8'));
+  const expected = target === 'wasm32-unknown-unknown' ? baseline.sha256 : baseline.proverSha256;
+  if (baseline.schemaVersion !== 1 || checksum !== expected) {
+    throw new Error(`Review the ${name} build and checksum before publishing (${checksum}).`);
+  }
+  mkdirSync(wasmOutputDirectory, { recursive: true });
+  const output = join(wasmOutputDirectory, name);
+  copyFileSync(source, output);
+  writeFileSync(`${output}.sha256`, `${checksum}  ${name}\n`, 'utf8');
+  console.log(`${name}: ${checksum}`);
 }
-writeFileSync(checksumOutput, `${checksum}  nito_wallet_crypto_web.wasm\n`, 'utf8');
-console.log(`WASM crypto core: ${checksum}`);
+
+build('wasm32-unknown-unknown', 'release', 'nito_wallet_crypto_web.wasm', buildEnvironment);
+build('wasm32-wasip1-threads', 'prover', 'nito_orchard_prover.wasm', {
+  ...buildEnvironment,
+  CC_wasm32_wasip1_threads: process.env.CC_wasm32_wasip1_threads || buildEnvironment.CC_wasm32_unknown_unknown || 'clang',
+  CFLAGS_wasm32_wasip1_threads: '-matomics -mbulk-memory -pthread',
+  RUSTFLAGS: '-C link-arg=--export=wasi_thread_start -C link-arg=--max-memory=2147483648',
+}, ['+nightly-2026-10-24']);

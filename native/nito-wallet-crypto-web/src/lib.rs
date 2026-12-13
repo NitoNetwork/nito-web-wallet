@@ -31,13 +31,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bip39::{Language, Mnemonic};
 use bitcoin::{
-    Amount, NetworkKind, PrivateKey, PublicKey, ScriptBuf, TxOut, base58,
+    NetworkKind, PrivateKey, PublicKey, ScriptBuf, TxOut, base58,
     bech32::{Hrp, segwit},
     bip32::{DerivationPath, Xpriv},
     hashes::{Hash, hash160},
     key::TapTweak,
     psbt::Psbt,
-    secp256k1::{Keypair, Message, Secp256k1, SecretKey},
+    secp256k1::{self, All, Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey},
     sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType},
 };
 use pbkdf2::pbkdf2_hmac;
@@ -46,6 +46,21 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(test)]
+use bitcoin::Amount;
+
+mod orchard_keys;
+mod orchard_scan;
+mod orchard_spend;
+
+#[cfg(target_arch = "wasm32")]
+fn orchard_dependency_random(bytes: &mut [u8]) -> Result<(), getrandom_compat::Error> {
+    fill_os_random(bytes).map_err(|_| getrandom_compat::Error::UNSUPPORTED)
+}
+
+#[cfg(target_arch = "wasm32")]
+getrandom_compat::register_custom_getrandom!(orchard_dependency_random);
 
 const NITO_HRP: &str = "nito";
 const NITO_P2PKH_PREFIX: u8 = 0x00;
@@ -83,6 +98,8 @@ impl Drop for SensitiveString {
 enum CryptoError {
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
+    #[error("Insufficient spendable funds for the amount and fee")]
+    InsufficientFunds,
     #[error("Invalid mnemonic")]
     InvalidMnemonic,
     #[error("Invalid private key: {0}")]
@@ -107,6 +124,7 @@ impl CryptoError {
     fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "INVALID_REQUEST",
+            Self::InsufficientFunds => "INSUFFICIENT_FUNDS",
             Self::InvalidMnemonic => "INVALID_MNEMONIC",
             Self::InvalidPrivateKey(_) => "INVALID_PRIVATE_KEY",
             Self::UnsupportedScriptType => "UNSUPPORTED_SCRIPT_TYPE",
@@ -239,12 +257,14 @@ struct SignPsbtRequest {
     #[serde(default)]
     bip39_passphrase: SensitiveString,
     psbt_base64: String,
+    shield: Option<orchard_spend::ShieldRequest>,
     signers: Vec<SignerRequest>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SignerRequest {
+    private_parent: Option<String>,
     txid: String,
     vout: u32,
     path: String,
@@ -255,6 +275,15 @@ struct SignerRequest {
 #[serde(rename_all = "camelCase")]
 struct SignPsbtResponse {
     psbt_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shield: Option<ShieldEnvelope>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShieldEnvelope {
+    effects_hex: String,
+    authorization_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -262,12 +291,14 @@ struct SignPsbtResponse {
 struct SignPsbtWithPrivateKeyRequest {
     private_key: String,
     psbt_base64: String,
+    shield: Option<orchard_spend::ShieldRequest>,
     signers: Vec<SingleKeySignerRequest>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SingleKeySignerRequest {
+    private_parent: Option<String>,
     txid: String,
     vout: u32,
     script_type: ScriptType,
@@ -276,6 +307,7 @@ struct SingleKeySignerRequest {
 
 #[derive(Clone)]
 struct CommonSignerRequest {
+    private_parent: Option<String>,
     txid: String,
     vout: u32,
     path: Option<String>,
@@ -470,9 +502,13 @@ fn validate_transparent_path(path: &str, script_type: ScriptType) -> Result<(), 
     let branch = components[4].parse::<u32>().ok();
     let index = components[5].parse::<u32>().ok();
 
+    let supported_account = match components[2] {
+        "0'" => matches!(account, Some(0 | 1)),
+        "1'" => account == Some(0),
+        _ => false,
+    };
     if components[1] != expected_purpose
-        || components[2] != "0'"
-        || !matches!(account, Some(0 | 1))
+        || !supported_account
         || !matches!(branch, Some(0 | 1))
         || !matches!(index, Some(value) if value <= MAX_DERIVATION_INDEX)
     {
@@ -706,6 +742,32 @@ fn derive_addresses(request: &str) -> Result<Value, CryptoError> {
     serde_json::to_value(addresses).map_err(|error| CryptoError::Crypto(error.to_string()))
 }
 
+// Bitcoin PSBT cannot carry a Nito private bundle in non_witness_utxo. Verify
+// the full txid commitment before accepting its separately encoded legacy output.
+fn authenticated_private_output(
+    proof: &str,
+    outpoint: bitcoin::OutPoint,
+    expected: &TxOut,
+) -> Result<(), CryptoError> {
+    use bitcoin::consensus::deserialize_partial;
+    let invalid = || CryptoError::InvalidPsbt("Invalid Nito previous output proof".into());
+    if proof.len() > 200_000 {
+        return Err(invalid());
+    }
+    let bytes = hex::decode(proof).map_err(|_| invalid())?;
+    if bytes.get(4..6) != Some(&[0, 2]) || bitcoin::Txid::hash(&bytes) != outpoint.txid {
+        return Err(invalid());
+    }
+    let (_, used) =
+        deserialize_partial::<Vec<bitcoin::TxIn>>(&bytes[6..]).map_err(|_| invalid())?;
+    let (outputs, _) =
+        deserialize_partial::<Vec<TxOut>>(&bytes[6 + used..]).map_err(|_| invalid())?;
+    if outputs.get(outpoint.vout as usize) != Some(expected) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn previous_output(psbt: &Psbt, index: usize) -> Result<TxOut, CryptoError> {
     let input = psbt
         .inputs
@@ -733,11 +795,50 @@ enum PendingSignature {
     Taproot(usize, bitcoin::taproot::Signature),
 }
 
+fn verified_ecdsa(
+    secp: &Secp256k1<All>,
+    message: &Message,
+    public_key: &PublicKey,
+    signature: secp256k1::ecdsa::Signature,
+) -> Result<bitcoin::ecdsa::Signature, CryptoError> {
+    secp.verify_ecdsa(message, &signature, &public_key.inner)
+        .map_err(|_| CryptoError::Crypto("ECDSA signature verification failed".into()))?;
+    Ok(bitcoin::ecdsa::Signature::sighash_all(signature))
+}
+
+fn verified_schnorr(
+    secp: &Secp256k1<All>,
+    message: &Message,
+    output_key: &XOnlyPublicKey,
+    signature: secp256k1::schnorr::Signature,
+) -> Result<bitcoin::taproot::Signature, CryptoError> {
+    secp.verify_schnorr(&signature, message, output_key)
+        .map_err(|_| CryptoError::Crypto("Schnorr signature verification failed".into()))?;
+    Ok(bitcoin::taproot::Signature {
+        signature,
+        sighash_type: TapSighashType::Default,
+    })
+}
+
+fn sign_schnorr_checked(
+    secp: &Secp256k1<All>,
+    message: &Message,
+    keypair: &Keypair,
+    output_key: &XOnlyPublicKey,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), CryptoError>,
+) -> Result<bitcoin::taproot::Signature, CryptoError> {
+    let mut aux_rand = Zeroizing::new([0u8; 32]);
+    fill(aux_rand.as_mut_slice())?;
+    let signature = secp.sign_schnorr_with_aux_rand(message, keypair, &aux_rand);
+    verified_schnorr(secp, message, output_key, signature)
+}
+
 fn sign_psbt_common(
     psbt_base64: &str,
     signer_requests: Vec<CommonSignerRequest>,
+    shield: Option<orchard_spend::ShieldRequest>,
     mut resolve_secret: impl FnMut(&CommonSignerRequest) -> Result<(SecretKey, bool), CryptoError>,
-) -> Result<String, CryptoError> {
+) -> Result<SignPsbtResponse, CryptoError> {
     let raw_psbt = BASE64
         .decode(psbt_base64)
         .map_err(|error| CryptoError::InvalidPsbt(error.to_string()))?;
@@ -759,8 +860,44 @@ fn sign_psbt_common(
         return Err(CryptoError::InvalidPsbt("duplicate signer metadata".into()));
     }
     let prevouts = (0..psbt.inputs.len())
-        .map(|index| previous_output(&psbt, index))
+        .map(|index| {
+            let output = previous_output(&psbt, index)?;
+            let outpoint = psbt.unsigned_tx.input[index].previous_output;
+            let signer = signers
+                .get(&(outpoint.txid.to_string(), outpoint.vout))
+                .ok_or(CryptoError::MissingSigner(index))?;
+            if matches!(signer.script_type, ScriptType::P2pkh) {
+                if let Some(proof) = &signer.private_parent {
+                    authenticated_private_output(proof, outpoint, &output)?;
+                } else {
+                    let parent = psbt.inputs[index]
+                        .non_witness_utxo
+                        .as_ref()
+                        .ok_or(CryptoError::MissingPrevout(index))?;
+                    if parent.compute_txid() != outpoint.txid
+                        || parent.output.get(outpoint.vout as usize) != Some(&output)
+                    {
+                        return Err(CryptoError::InvalidPsbt(
+                            "Legacy previous output mismatch".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(output)
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    let bundle = shield
+        .map(|request| orchard_spend::build_shield(request, &psbt.unsigned_tx, &prevouts))
+        .transpose()?;
+    let commitment = bundle
+        .as_ref()
+        .map(|b| bitcoin::hashes::sha256d::Hash::hash(&b.effects).to_byte_array());
+    let commit = |preimage: &mut Vec<u8>, suffix: usize| {
+        if let Some(hash) = commitment {
+            let offset = preimage.len() - suffix;
+            preimage.splice(offset..offset, hash);
+        }
+    };
     let secp = Secp256k1::new();
     let signatures = {
         let mut cache = SighashCache::new(&psbt.unsigned_tx);
@@ -791,41 +928,52 @@ fn sign_psbt_common(
                             "taproot internal key mismatch for input {index}"
                         )));
                     }
-                    let sighash = cache
-                        .taproot_key_spend_signature_hash(
+                    let mut preimage = Vec::new();
+                    cache
+                        .taproot_encode_signing_data_to(
+                            &mut preimage,
                             index,
                             &Prevouts::All(&prevouts),
+                            None,
+                            None,
                             TapSighashType::Default,
                         )
                         .map_err(|error| CryptoError::Crypto(error.to_string()))?;
-                    let message = Message::from_digest(sighash.to_byte_array());
-                    let keypair = keypair.tap_tweak(&secp, None).to_keypair();
-                    let signature = secp.sign_schnorr_no_aux_rand(&message, &keypair);
-                    signatures.push(PendingSignature::Taproot(
-                        index,
-                        bitcoin::taproot::Signature {
-                            signature,
-                            sighash_type: TapSighashType::Default,
-                        },
-                    ));
+                    // Core commits before spend_type and the four-byte input index.
+                    commit(&mut preimage, 5);
+                    let message =
+                        Message::from_digest(bitcoin::TapSighash::hash(&preimage).to_byte_array());
+                    // Verify against the BIP86 output key derived independently of the signing tweak.
+                    let (output_key, _) = internal_key.tap_tweak(&secp, None);
+                    let signature = sign_schnorr_checked(
+                        &secp,
+                        &message,
+                        &keypair.tap_tweak(&secp, None).to_keypair(),
+                        &output_key.to_x_only_public_key(),
+                        fill_os_random,
+                    )?;
+                    signatures.push(PendingSignature::Taproot(index, signature));
                 }
                 ScriptType::P2pkh => {
-                    let sighash = cache
-                        .legacy_signature_hash(
+                    let mut preimage = Vec::new();
+                    cache
+                        .legacy_encode_signing_data_to(
+                            &mut preimage,
                             index,
                             &prevouts[index].script_pubkey,
                             EcdsaSighashType::All.to_u32(),
                         )
+                        .is_sighash_single_bug()
                         .map_err(|error| CryptoError::Crypto(error.to_string()))?;
-                    let message = Message::from_digest(sighash.to_byte_array());
+                    commit(&mut preimage, 4);
+                    let message = Message::from_digest(
+                        bitcoin::hashes::sha256d::Hash::hash(&preimage).to_byte_array(),
+                    );
                     let signature = secp.sign_ecdsa(&message, &secret_key);
                     signatures.push(PendingSignature::Ecdsa(
                         index,
                         public_key,
-                        bitcoin::ecdsa::Signature {
-                            signature,
-                            sighash_type: EcdsaSighashType::All,
-                        },
+                        verified_ecdsa(&secp, &message, &public_key, signature)?,
                     ));
                 }
                 ScriptType::P2shP2wpkh | ScriptType::P2wpkh => {
@@ -847,23 +995,28 @@ fn sign_psbt_common(
                         ScriptType::P2wpkh => &prevouts[index].script_pubkey,
                         _ => unreachable!(),
                     };
-                    let sighash = cache
-                        .p2wpkh_signature_hash(
+                    let script_code = witness_program.p2wpkh_script_code().ok_or_else(|| {
+                        CryptoError::InvalidPsbt("Invalid witness program".into())
+                    })?;
+                    let mut preimage = Vec::new();
+                    cache
+                        .segwit_v0_encode_signing_data_to(
+                            &mut preimage,
                             index,
-                            witness_program,
-                            Amount::from_sat(prevouts[index].value.to_sat()),
+                            &script_code,
+                            prevouts[index].value,
                             EcdsaSighashType::All,
                         )
                         .map_err(|error| CryptoError::Crypto(error.to_string()))?;
-                    let message = Message::from_digest(sighash.to_byte_array());
+                    commit(&mut preimage, 4);
+                    let message = Message::from_digest(
+                        bitcoin::hashes::sha256d::Hash::hash(&preimage).to_byte_array(),
+                    );
                     let signature = secp.sign_ecdsa(&message, &secret_key);
                     signatures.push(PendingSignature::Ecdsa(
                         index,
                         public_key,
-                        bitcoin::ecdsa::Signature {
-                            signature,
-                            sighash_type: EcdsaSighashType::All,
-                        },
+                        verified_ecdsa(&secp, &message, &public_key, signature)?,
                     ));
                 }
             }
@@ -885,7 +1038,13 @@ fn sign_psbt_common(
         }
     }
 
-    Ok(BASE64.encode(psbt.serialize()))
+    Ok(SignPsbtResponse {
+        psbt_base64: BASE64.encode(psbt.serialize()),
+        shield: bundle.map(|b| ShieldEnvelope {
+            effects_hex: hex::encode(b.effects),
+            authorization_hex: hex::encode(b.authorization),
+        }),
+    })
 }
 
 fn sign_psbt(request: &str) -> Result<Value, CryptoError> {
@@ -895,6 +1054,7 @@ fn sign_psbt(request: &str) -> Result<Value, CryptoError> {
         .signers
         .into_iter()
         .map(|signer| CommonSignerRequest {
+            private_parent: signer.private_parent,
             txid: signer.txid,
             vout: signer.vout,
             path: Some(signer.path),
@@ -902,7 +1062,7 @@ fn sign_psbt(request: &str) -> Result<Value, CryptoError> {
             public_key_compressed: true,
         })
         .collect();
-    let psbt_base64 = sign_psbt_common(&request.psbt_base64, signers, |signer| {
+    let response = sign_psbt_common(&request.psbt_base64, signers, request.shield, |signer| {
         let path = signer
             .path
             .as_deref()
@@ -910,7 +1070,6 @@ fn sign_psbt(request: &str) -> Result<Value, CryptoError> {
         validate_transparent_path(path, signer.script_type)?;
         Ok((derive_secret(&root, path)?, true))
     })?;
-    let response = SignPsbtResponse { psbt_base64 };
     serde_json::to_value(response).map_err(|error| CryptoError::Crypto(error.to_string()))
 }
 
@@ -922,6 +1081,7 @@ fn sign_psbt_with_private_key(request: &str) -> Result<Value, CryptoError> {
         .signers
         .into_iter()
         .map(|signer| CommonSignerRequest {
+            private_parent: signer.private_parent,
             txid: signer.txid,
             vout: signer.vout,
             path: None,
@@ -929,11 +1089,10 @@ fn sign_psbt_with_private_key(request: &str) -> Result<Value, CryptoError> {
             public_key_compressed: signer.public_key_compressed,
         })
         .collect();
-    let psbt_base64 = sign_psbt_common(&request.psbt_base64, signers, |signer| {
+    let response = sign_psbt_common(&request.psbt_base64, signers, request.shield, |signer| {
         Ok((private_key.secret_key, signer.public_key_compressed))
     })?;
-    serde_json::to_value(SignPsbtResponse { psbt_base64 })
-        .map_err(|error| CryptoError::Crypto(error.to_string()))
+    serde_json::to_value(response).map_err(|error| CryptoError::Crypto(error.to_string()))
 }
 
 fn dispatch(operation: &str, request: &str) -> Result<Value, CryptoError> {
@@ -942,6 +1101,21 @@ fn dispatch(operation: &str, request: &str) -> Result<Value, CryptoError> {
         "generateMnemonic" => generate_mnemonic(request),
         "pbkdf2" => pbkdf2(request),
         "deriveAddresses" => derive_addresses(request),
+        "deriveOrchardAddress" => orchard_keys::derive_orchard_address(request),
+        "prepareOrchardReader" => orchard_scan::prepare_reader(request),
+        "scanMempoolOrchardNotes" => orchard_scan::scan_mempool(request),
+        "scanOrchardBatch" => orchard_scan::scan_batch(request),
+        "getOrchardWitnesses" => orchard_scan::get_witnesses(request),
+        "scanPreparedOrchardNotes" => orchard_scan::scan_prepared(request),
+        "scanOrchardNotes" => orchard_scan::scan_orchard_notes(request),
+        "quoteScannedOrchardNotes" => orchard_spend::quote_scanned_notes(request),
+        "planOrchardConsolidation" => orchard_spend::plan_consolidation(request),
+        "quoteOrchardSpend" => orchard_spend::quote_orchard_spend(request),
+        "warmOrchardProver" => {
+            orchard_spend::proving_key();
+            Ok(Value::Null)
+        }
+        "buildOrchardSpend" => orchard_spend::build_orchard_spend(request),
         "inspectPrivateKey" => inspect_private_key(request),
         "signPsbt" => sign_psbt(request),
         "signPsbtWithPrivateKey" => sign_psbt_with_private_key(request),
@@ -1037,7 +1211,9 @@ pub unsafe extern "C" fn nito_wallet_crypto_invoke(
 /// not already been released.
 pub unsafe extern "C" fn nito_wallet_crypto_free(value: *mut c_char) {
     if !value.is_null() {
-        unsafe { drop(CString::from_raw(value)) };
+        unsafe { CString::from_raw(value) }
+            .into_bytes_with_nul()
+            .zeroize();
     }
 }
 
@@ -1488,6 +1664,8 @@ mod tests {
         for (path, script_type) in [
             ("m/84'/0'/1'/0/10000", "p2wpkh"),
             ("m/84'/0'/2'/0/0", "p2wpkh"),
+            ("m/84'/1'/1'/0/0", "p2wpkh"),
+            ("m/84'/2'/0'/0/0", "p2wpkh"),
             ("m/84'/0'/0'/2/0", "p2wpkh"),
             ("m/44'/0'/0'/0/0", "p2wpkh"),
         ] {
@@ -1500,6 +1678,86 @@ mod tests {
             );
             assert!(matches!(result, Err(CryptoError::InvalidPath(_))));
         }
+    }
+
+    #[test]
+    fn schnorr_matches_bip340_signing_vectors() {
+        // bitcoin/bips, bip-0340/test-vectors.csv, vectors 1 and 2 (nonzero aux_rand).
+        let secp = Secp256k1::new();
+        for (secret, public, aux, digest, expected) in [
+            (
+                "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
+                "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+                "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE33418906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A",
+            ),
+            (
+                "C90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B14E5C9",
+                "DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8",
+                "C87AA53824B4D7AE2EB035A2B5BBBCCC080E76CDC6D1692C4B0B62D798E6D906",
+                "7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C",
+                "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1BAB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7",
+            ),
+        ] {
+            let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_str(secret).unwrap());
+            let output_key = XOnlyPublicKey::from_str(public).unwrap();
+            let message = Message::from_digest(hex::decode(digest).unwrap().try_into().unwrap());
+            let signed = sign_schnorr_checked(&secp, &message, &keypair, &output_key, |bytes| {
+                hex::decode_to_slice(aux, bytes).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(hex::encode_upper(signed.signature.as_ref()), expected);
+        }
+    }
+
+    #[test]
+    fn schnorr_rejects_failed_or_empty_entropy() {
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &scalar_one_secret_key());
+        let (output_key, _) = keypair.x_only_public_key();
+        let message = Message::from_digest([42; 32]);
+        for fail in [true, false] {
+            let result = sign_schnorr_checked(&secp, &message, &keypair, &output_key, |bytes| {
+                fill_random_with(bytes, |buffer| {
+                    if fail {
+                        buffer[0] = 1;
+                        return Err(());
+                    }
+                    Ok(())
+                })
+            });
+            assert!(matches!(result, Err(CryptoError::Entropy)));
+        }
+    }
+
+    #[test]
+    fn rejects_tampered_ecdsa_and_schnorr_signatures() {
+        let secp = Secp256k1::new();
+        let secret = scalar_one_secret_key();
+        let keypair = Keypair::from_secret_key(&secp, &secret);
+        let public = PublicKey::new(keypair.public_key());
+        let (output_key, _) = keypair.x_only_public_key();
+        let message = Message::from_digest([42; 32]);
+
+        let mut ecdsa = secp.sign_ecdsa(&message, &secret).serialize_compact();
+        ecdsa[63] ^= 1;
+        let altered = secp256k1::ecdsa::Signature::from_compact(&ecdsa).unwrap();
+        assert!(matches!(
+            verified_ecdsa(&secp, &message, &public, altered),
+            Err(CryptoError::Crypto(_))
+        ));
+
+        let mut schnorr = secp
+            .sign_schnorr_with_aux_rand(&message, &keypair, &[1; 32])
+            .serialize();
+        schnorr[63] ^= 1;
+        let altered = secp256k1::schnorr::Signature::from_slice(&schnorr).unwrap();
+        assert!(matches!(
+            verified_schnorr(&secp, &message, &output_key, altered),
+            Err(CryptoError::Crypto(_))
+        ));
     }
 
     #[test]
@@ -1713,8 +1971,17 @@ mod tests {
 
     #[test]
     fn signs_a_bip86_taproot_psbt() {
+        assert_bip86_taproot_psbt_signs("m/86'/0'/0'/0/0");
+    }
+
+    #[test]
+    fn signs_a_testnet_bip86_taproot_psbt() {
+        assert_bip86_taproot_psbt_signs("m/86'/1'/0'/0/0");
+    }
+
+    fn assert_bip86_taproot_psbt_signs(path: &str) {
         let root = master_xpriv(MNEMONIC).unwrap();
-        let secret_key = derive_secret(&root, "m/86'/0'/0'/0/0").unwrap();
+        let secret_key = derive_secret(&root, path).unwrap();
         let secp = Secp256k1::new();
         let keypair = Keypair::from_secret_key(&secp, &secret_key);
         let (internal_key, _) = keypair.x_only_public_key();
@@ -1747,7 +2014,7 @@ mod tests {
                 "signers": [{
                     "txid": outpoint.txid.to_string(),
                     "vout": 1,
-                    "path": "m/86'/0'/0'/0/0",
+                    "path": path,
                     "scriptType": "p2tr"
                 }]
             })
@@ -1760,7 +2027,28 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(signed.inputs[0].tap_key_sig.is_some());
+        let signed_input = signed.inputs[0].tap_key_sig.unwrap();
+        assert_eq!(signed_input.sighash_type, TapSighashType::Default);
+        let prevout = psbt.inputs[0].witness_utxo.as_ref().unwrap();
+        let sighash = SighashCache::new(&psbt.unsigned_tx)
+            .taproot_key_spend_signature_hash(
+                0,
+                &Prevouts::All(&[prevout]),
+                TapSighashType::Default,
+            )
+            .unwrap();
+        let message = Message::from_digest(sighash.to_byte_array());
+        let (output_key, _) = internal_key.tap_tweak(&secp, None);
+        secp.verify_schnorr(
+            &signed_input.signature,
+            &message,
+            &output_key.to_x_only_public_key(),
+        )
+        .unwrap();
+        assert!(
+            secp.verify_schnorr(&signed_input.signature, &message, &internal_key)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1876,4 +2164,16 @@ mod tests {
         .unwrap();
         assert_eq!(signed.inputs[0].partial_sigs.len(), 1);
     }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nito_prover_init_threads(count: u32) -> u32 {
+    if !(1..=16).contains(&count) {
+        return 0;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(count as usize)
+        .build_global()
+        .is_ok() as u32
 }

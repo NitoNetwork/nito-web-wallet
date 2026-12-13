@@ -3,19 +3,21 @@ import type {
   NitoElectrumClient,
 } from '../network/electrum';
 import { NitoElectrumClient as DefaultNitoElectrumClient } from '../network/electrum';
+import type { NitoNetwork } from '../network/nitoNetworks';
 import type {
   SingleKeyAddress,
   WalletSessionSummary,
 } from '../crypto/workerProtocol';
-import type { HdBranch, HdScanRequirement } from '../domain/wallet-policy';
+import { DEFAULT_HD_GAP_LIMIT, type HdBranch, type HdScanRequirement } from '../domain/wallet-policy';
 import {
+  addressStatusNeedsHdDiscovery,
   scanSingleKeyWallet,
   scanTransparentHdRecoveryRanges,
   scanTransparentHdWallet,
   refreshTransparentWalletSnapshot,
   TransparentScanAbortedError,
   TransparentScanIncompleteError,
-  TransparentSnapshotIntegrityError,
+  TransparentBalanceMismatchError,
   type DeepRecoveryRange,
   type ElectrumReader,
   type HdAddressDeriver,
@@ -83,13 +85,18 @@ export type WalletSnapshotRecord = Readonly<{
 export type WalletNetworkState = Readonly<{
   status: WalletNetworkStatus;
   record?: WalletSnapshotRecord;
-  progress?: TransparentScanProgress;
+  syncPercent?: number;
   serverUrl: string;
   blockHeight: number;
   errorCode?: string;
 }>;
 
 type WalletNetworkListener = (state: WalletNetworkState) => void;
+type AddressWatch = {
+  unsubscribe?: () => void;
+  status?: string | null;
+  renew: boolean;
+};
 type StaleReason = NonNullable<WalletSnapshotRecord['staleReason']>;
 type PendingBroadcastReconciliation = {
   transaction: AcceptedTransparentTransaction;
@@ -154,7 +161,7 @@ export class WalletNetworkController {
   private pendingReorg = false;
   private connectionUnsubscribe: (() => void) | undefined;
   private blockUnsubscribe: (() => void) | undefined;
-  private addressUnsubscribes: Array<() => void> = [];
+  private readonly addressWatches = new Map<string, AddressWatch>();
   private pendingBroadcast: PendingBroadcastReconciliation | undefined;
   private broadcastReconciliationTimer:
     | ReturnType<typeof setTimeout>
@@ -163,7 +170,8 @@ export class WalletNetworkController {
   constructor(
     private readonly createClient: () => WalletElectrumPort = () =>
       new DefaultNitoElectrumClient() as NitoElectrumClient,
-    private readonly gapLimit = 20,
+    private readonly gapLimit = DEFAULT_HD_GAP_LIMIT,
+    private readonly network: NitoNetwork = 'mainnet',
   ) {}
 
   getState(): WalletNetworkState {
@@ -249,7 +257,7 @@ export class WalletNetworkController {
     ) {
       throw new Error('Transaction tracking requires a known wallet address.');
     }
-    this.requestSync({ silent: true, onlyAddresses: requested });
+    this.requestSync({ silent: true, refreshAddresses: requested });
     await this.waitForIdle();
     return this.state;
   }
@@ -343,7 +351,7 @@ export class WalletNetworkController {
     if (acceptedTransaction) {
       this.requestSync({
         silent: true,
-        onlyAddresses: acceptedTransactionAddresses(acceptedTransaction),
+        refreshAddresses: acceptedTransactionAddresses(acceptedTransaction),
       });
     } else {
       this.requestSync({ rescanGap: true });
@@ -417,7 +425,7 @@ export class WalletNetworkController {
 
     this.requestSync({
       silent: true,
-      onlyAddresses: [
+      refreshAddresses: [
         ...new Set([
           ...acceptedTransactionAddresses(originalTransaction),
           ...acceptedTransactionAddresses(replacement),
@@ -525,7 +533,7 @@ export class WalletNetworkController {
         ...this.state,
         status: client.connected ? 'scanning' : 'connecting',
         serverUrl: client.currentServerUrl,
-        progress: undefined,
+        syncPercent: undefined,
         errorCode: undefined,
       });
     }
@@ -542,29 +550,37 @@ export class WalletNetworkController {
           blockHeight: client.blockHeight,
         });
       }
-      const onProgress = (progress: TransparentScanProgress) => {
-        if (!silent && generation === this.generation) {
-          this.publish({ ...this.state, progress });
-        }
-      };
+      const onProgress = silent ? undefined : (progress: TransparentScanProgress) =>
+        this.reportScanProgress(generation, progress);
+      const confirmAddressEmpty = (address: string) =>
+        this.subscribeNewAddress(address, generation, abortController.signal);
       let snapshot: TransparentWalletSnapshot;
-      const previousSnapshot = this.state.record?.snapshot;
-      const targetedAddresses = options.rescanGap
-        ? []
-        : [
-            ...new Set([
-              ...(options.onlyAddresses ?? []),
-              ...(this.pendingBroadcast?.addresses ?? []),
-            ]),
-          ];
-      const targeted = Boolean(
-        previousSnapshot && targetedAddresses.length > 0,
-      );
+      const previousRecord = this.state.record;
+      const previousSnapshot = previousRecord?.snapshot;
+      const refreshAddresses = new Set([
+        ...(options.refreshAddresses ?? []),
+        ...(this.pendingBroadcast?.addresses ?? []),
+      ]);
+      if (previousRecord?.status === 'stale') {
+        // A failed read can leave a recovered address empty in the snapshot
+        // even though its subscription already reported history.
+        for (const [address, watch] of this.addressWatches) {
+          if (watch.status != null || watch.renew) refreshAddresses.add(address);
+        }
+      }
+      const targets = previousSnapshot?.addresses.filter((address) => refreshAddresses.has(address.address)) ?? [];
+      const incremental = previousRecord?.status === 'fresh' && !options.rescanGap &&
+        refreshAddresses.size > 0 && targets.length === refreshAddresses.size;
+      // A first payment may extend a branch. Other watched addresses remain current
+      // until their own notification or an authoritative full refresh.
+      const targeted = incremental && !targets.some((address) =>
+        addressStatusNeedsHdDiscovery(previousRecord.snapshot, address));
       if (targeted) {
         snapshot = await refreshTransparentWalletSnapshot({
-          snapshot: previousSnapshot!,
-          addresses: targetedAddresses,
+          snapshot: previousRecord.snapshot,
+          addresses: [...refreshAddresses],
           electrum: client,
+          confirmAddressEmpty,
           signal: abortController.signal,
         });
       } else if (session.wallet.hd) {
@@ -572,21 +588,27 @@ export class WalletNetworkController {
         snapshot = await scanTransparentHdWallet({
           sessionId: session.wallet.sessionId,
           sourceKind: session.wallet.source as HdSourceKind,
+          network: this.network,
           electrum: client,
           deriveAddresses: session.deriveAddresses!,
           gapLimit: this.gapLimit,
           previousSnapshot,
           issuedAddresses,
+          refreshAddresses,
+          reuseUnchanged: incremental,
+          confirmAddressEmpty,
           signal: abortController.signal,
-          onProgress: silent ? undefined : onProgress,
+          onProgress,
         });
       } else {
         snapshot = await scanSingleKeyWallet({
+          network: this.network,
           addresses: session.wallet.primaryAddresses as SingleKeyAddress[],
           electrum: client,
+          confirmAddressEmpty,
           previousSnapshot,
           signal: abortController.signal,
-          onProgress: silent ? undefined : onProgress,
+          onProgress,
         });
       }
       if (generation !== this.generation || !client.connected) {
@@ -612,9 +634,10 @@ export class WalletNetworkController {
       }
       if (pendingBroadcast) this.clearBroadcastReconciliation();
       const record = freshRecord(client, snapshot);
-      if (!targeted)
-        await this.installAddressSubscriptions(snapshot, generation);
-      if (generation !== this.generation)
+      if (!targeted) {
+        await this.watchRetainedAddresses(snapshot, confirmAddressEmpty);
+      }
+      if (generation !== this.generation || abortController.signal.aborted || !client.connected)
         throw new TransparentScanAbortedError();
       this.publish({
         status: 'ready',
@@ -625,14 +648,14 @@ export class WalletNetworkController {
     } catch (caught) {
       if (
         this.pendingBroadcast &&
-        caught instanceof TransparentSnapshotIntegrityError &&
-        caught.message.includes('balance/listunspent mismatch')
+        caught instanceof TransparentBalanceMismatchError
       ) {
         this.scheduleBroadcastReconciliation(this.pendingBroadcast);
         return;
       }
       this.publishFailure(caught, 'network-error', generation);
     } finally {
+      if (generation === this.generation) this.pruneAddressWatches();
       if (this.scanAbortController === abortController)
         this.scanAbortController = undefined;
     }
@@ -646,27 +669,30 @@ export class WalletNetworkController {
   ): Promise<void> {
     const abortController = new AbortController();
     this.scanAbortController = abortController;
-    this.publish({ ...this.state, status: 'scanning', progress: undefined });
+    this.publish({ ...this.state, status: 'scanning', syncPercent: undefined });
     try {
       await client.connect();
+      const confirmAddressEmpty = (address: string) =>
+        this.subscribeNewAddress(address, generation, abortController.signal);
       const snapshot = await scanTransparentHdRecoveryRanges({
         sessionId: session.wallet.sessionId,
         sourceKind: session.wallet.source as HdSourceKind,
+        network: this.network,
         ranges,
         electrum: client,
         deriveAddresses: session.deriveAddresses!,
         baseSnapshot: this.state.record?.snapshot,
+        confirmAddressEmpty,
         signal: abortController.signal,
-        onProgress: (progress) => {
-          if (generation === this.generation)
-            this.publish({ ...this.state, progress });
-        },
+        onProgress: (progress) => this.reportScanProgress(generation, progress),
       });
       if (generation !== this.generation || !client.connected) {
         throw new TransparentScanAbortedError();
       }
       const record = freshRecord(client, snapshot);
-      await this.installAddressSubscriptions(snapshot, generation);
+      await this.watchRetainedAddresses(snapshot, confirmAddressEmpty);
+      if (generation !== this.generation || abortController.signal.aborted || !client.connected)
+        throw new TransparentScanAbortedError();
       this.publish({
         status: 'ready',
         record,
@@ -676,57 +702,91 @@ export class WalletNetworkController {
     } catch (caught) {
       this.publishFailure(caught, 'network-error', generation);
     } finally {
+      if (generation === this.generation) this.pruneAddressWatches();
       if (this.scanAbortController === abortController)
         this.scanAbortController = undefined;
     }
   }
 
-  private async installAddressSubscriptions(
-    snapshot: TransparentWalletSnapshot,
-    generation: number,
-  ) {
+  private reportSyncProgress(generation: number, completed: number, total: number) {
+    if (generation !== this.generation || total === 0) return;
+    const percent = Math.min(99, Math.round(100 * completed / total));
+    // Discovery can schedule more addresses while a scan is running.
+    if (percent > (this.state.syncPercent ?? -1)) {
+      this.publish({ ...this.state, syncPercent: percent });
+    }
+  }
+
+  private reportScanProgress(generation: number, progress: TransparentScanProgress) {
+    const { completedAddresses, scheduledAddresses } = progress;
+    this.reportSyncProgress(generation, completedAddresses, scheduledAddresses);
+  }
+
+  /** A subscription response can establish emptiness once. Later reads remain authoritative. */
+  private async subscribeNewAddress(address: string, generation: number, signal: AbortSignal) {
     const client = this.client;
-    if (!client) throw new TransparentScanAbortedError();
-    this.clearAddressSubscriptions();
-    const addresses = [
-      ...new Set(snapshot.addresses.map(({ address }) => address)),
-    ];
-    const installed: Array<() => void> = [];
+    if (!client?.connected || signal.aborted || generation !== this.generation)
+      throw new TransparentScanAbortedError();
+
+    const existing = this.addressWatches.get(address);
+    if (existing) {
+      if (!existing.renew || !existing.unsubscribe) return false;
+      existing.unsubscribe();
+    }
+    const watch: AddressWatch = { renew: false };
+    this.addressWatches.set(address, watch);
     try {
-      await mapWithConcurrency(
-        addresses,
-        SUBSCRIPTION_CONCURRENCY,
-        async (address) => {
-          const subscription = await client.subscribeAddressStatus(
-            address,
-            () => {
-              if (generation !== this.generation) return;
-              const known = this.state.record?.snapshot.addresses.find(
-                (candidate) => candidate.address === address,
-              );
-              this.resetBroadcastReconciliationRetries(address);
-              this.requestSync({ silent: true, onlyAddresses: [address] });
-              if (this.session?.wallet.hd === true && known?.used === false) {
-                this.requestSync({ silent: true, rescanGap: true });
-              }
-            },
-          );
-          if (generation !== this.generation) {
-            subscription.unsubscribe();
-            throw new TransparentScanAbortedError();
-          }
-          installed.push(subscription.unsubscribe);
-        },
-      );
-      this.addressUnsubscribes = installed;
-    } catch (caught) {
-      for (const unsubscribe of installed) unsubscribe();
-      throw caught;
+      const subscription = await client.subscribeAddressStatus(address, (status) => {
+        if (this.addressWatches.get(address) !== watch) return;
+        watch.status = status;
+        // ElectrumX can send null when it drops a watch. Re-subscribe before
+        // trusting emptiness, even if its last notification was null.
+        if (status === null) watch.renew = true;
+        this.resetBroadcastReconciliationRetries(address);
+        this.requestSync({
+          silent: true,
+          refreshAddresses: [address],
+        });
+      });
+      if (this.addressWatches.get(address) !== watch || signal.aborted || !client.connected) {
+        subscription.unsubscribe();
+        throw new TransparentScanAbortedError();
+      }
+      watch.unsubscribe = subscription.unsubscribe;
+      if (watch.status !== undefined) return false;
+      watch.status = subscription.status;
+      return subscription.status === null;
+    } catch (error) {
+      if (this.addressWatches.get(address) === watch) this.addressWatches.delete(address);
+      throw error;
+    }
+  }
+
+  private async watchRetainedAddresses(
+    snapshot: TransparentWalletSnapshot,
+    confirmAddressEmpty: (address: string) => Promise<boolean>,
+  ) {
+    // An explicit recovery address outside the standard gap may be retained
+    // without another scan. Restore its watch after a connection loss.
+    const missing = snapshot.addresses.filter(({ address }) => !this.addressWatches.has(address));
+    await mapWithConcurrency(missing, SUBSCRIPTION_CONCURRENCY, async ({ address }) => {
+      if (!await confirmAddressEmpty(address)) this.requestSync({ silent: true, refreshAddresses: [address] });
+    });
+  }
+
+  private pruneAddressWatches() {
+    const addresses = new Set(this.state.record?.snapshot.addresses.map(({ address }) => address));
+    for (const [address, watch] of this.addressWatches) {
+      if (!addresses.has(address)) {
+        watch.unsubscribe?.();
+        this.addressWatches.delete(address);
+      }
     }
   }
 
   private clearAddressSubscriptions() {
-    for (const unsubscribe of this.addressUnsubscribes.splice(0)) unsubscribe();
+    for (const watch of this.addressWatches.values()) watch.unsubscribe?.();
+    this.addressWatches.clear();
   }
 
   private clearBroadcastReconciliation() {
@@ -761,12 +821,14 @@ export class WalletNetworkController {
     this.broadcastReconciliationTimer = setTimeout(() => {
       this.broadcastReconciliationTimer = undefined;
       if (this.pendingBroadcast !== pending) return;
-      this.requestSync({ silent: true, onlyAddresses: pending.addresses });
+      this.requestSync({ silent: true, refreshAddresses: pending.addresses });
     }, delay);
   }
 
   private handleConnectionState(connection: ElectrumConnectionState) {
     if (!connection.connected) {
+      this.scanAbortController?.abort();
+      this.clearAddressSubscriptions();
       this.markCurrentRecordStale('connection-lost');
     } else if (connection.reconnected) {
       this.requestSync();
@@ -786,7 +848,7 @@ export class WalletNetworkController {
     this.resetBroadcastReconciliationRetries();
     const pendingAddresses = addressesNeedingBlockRefresh(snapshot);
     if (pendingAddresses.length > 0) {
-      this.requestSync({ silent: true, onlyAddresses: pendingAddresses });
+      this.requestSync({ silent: true, refreshAddresses: pendingAddresses });
     }
   }
 

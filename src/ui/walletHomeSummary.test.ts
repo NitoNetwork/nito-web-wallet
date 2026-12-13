@@ -17,7 +17,7 @@ const presentation = (
   });
 
 describe('wallet home balance presentation', () => {
-  it('keeps only the spendable metric when no conditional balance exists', () => {
+  it('hides pending and immature amounts when both are zero', () => {
     expect(presentation()).toMatchObject({
       showPending: false,
       showImmature: false,
