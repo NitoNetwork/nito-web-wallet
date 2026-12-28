@@ -70,8 +70,8 @@ describe('wallet languages', () => {
       'translateCatalogMessage(language, key, variables)',
     );
     expect(dashboard).toContain('const translatorRef = useRef(t);');
-    expect(dashboard).toContain('}, [chain, deriveAddresses, orchard, summary]);');
-    expect(dashboard).not.toContain('}, [chain, deriveAddresses, orchard, summary, t]);');
+    expect(dashboard).toContain('}, [cache, chain, deriveAddresses, orchard, summary]);');
+    expect(dashboard).not.toContain('}, [cache, chain, deriveAddresses, orchard, summary, t]);');
   });
 
   it('contains the same complete key and placeholder set in every language', () => {

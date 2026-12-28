@@ -4,7 +4,7 @@
 
 The React interface owns transient view state only. A dedicated Web Worker owns wallet sessions and calls the Rust/WASM cryptographic core for mnemonic generation, key derivation, address derivation, and PSBT signing. Once a wallet session is opened, recovery phrases, optional BIP39 passphrases, and private keys are held in the Worker's encrypted, ephemeral session vault. Electrum clients run outside the Worker and receive public addresses and signed transactions, never wallet secrets.
 
-No backend account, application database, or wallet storage service is required.
+No backend account, server-side wallet database or remote storage service is required.
 
 ## Wallet sources
 
@@ -33,9 +33,21 @@ The wallet binds each range to the tip from `get_state`, requests at most 1,000 
 
 For confirmed actions, v3 decodes directly into bytes. The v2 fallback decodes its hex fields once. Both paths transfer owned batches of up to 512 records (148 bytes each) to the crypto worker. Heights and txids stay in compact arrays until the reader reports a related position. The network encoding is unchanged.
 
-The scan samples the session's proof thread limit at each batch. The reader counts as one lane and can share its compiled portable WASM module and read-only Orchard context with dedicated local workers over private channels. No signing secret is passed to these workers. Small batches run on the reader alone. Only trial decryption runs in parallel. One reader applies results in chain order, detects duplicate spends using exact 32-byte nullifiers in small sorted pages, updates witnesses and checks each page root. If a helper fails before commit, the intact batch runs locally in series. A failed commit or root check stops the scan. Helpers terminate on completion, inactivity or session teardown. No cursor, keys or notes persist across sessions.
+The scan samples the session's proof thread limit at each batch. The reader counts as one lane and can share its compiled portable WASM module and read-only Orchard context with dedicated local workers over private channels. No signing secret is passed to these workers. Small batches run on the reader alone. Only trial decryption runs in parallel. One reader applies results in chain order, detects duplicate spends using exact 32-byte nullifiers in small sorted pages, updates witnesses and checks each page root. If a helper fails before commit, the intact batch runs locally in series. A failed commit or root check stops the scan. Helpers terminate on completion, inactivity or session teardown. Only the optional encrypted checkpoints described below can persist scan state.
 
 An unadvertised capability or a method-not-found response uses the older transport. Malformed results, mismatched anchors and partial responses cannot establish a fresh balance. Neither transport sends Orchard viewing keys. A server still sees the client's network connection and transparent script subscriptions.
+
+### Encrypted local checkpoints
+
+The worker obtains domain-separated input from the normalized BIP39 seed, including any passphrase, or the scalar and compression mode of a single key. An email wallet and its equivalent recovery phrase use the same seed. A single PBKDF2-SHA512 block (220,000 iterations) binds that input to the format, network genesis and a random public profile salt. Independent segments supply the 256-bit AES key and a 128-bit opaque record namespace. The worker imports the key as non-extractable and clears temporary byte buffers. Each record uses a fresh 96-bit random IV and authenticates its context, purpose and random revision with AES-GCM.
+
+The IndexedDB store commits a new encrypted manifest, immutable page records and removals atomically. A grant check protects against revoked tabs. A revision check prevents concurrent writers from resurrecting an erased or superseded snapshot. Rebuilding one wallet leaves random revision markers to reject old writes. Full erasure clears the store including its grant. Locking destroys the session worker.
+
+On startup the wallet derives addresses and subscribes as usual. It can reuse a confirmed transparent row after validating its block and current Electrum status. The status was computed from the server-ordered transaction history before UI sorting. The wallet rechecks outputs and recomputes confirmations and totals.
+
+Orchard retains up to three authenticated checkpoints. The reader rebuilds a pruned witness tree and verifies the root. Only the directory of nullifier pages is needed at startup. Each subsequent batch authenticates the pages needed for both spends and newly detected receipts before committing. A missing page forces a fresh scan. Unchanged pages are shared between checkpoints. An empty extension can update the anchor without rewriting the frontier. Long initial scans publish intermediate checkpoints at verified page boundaries. The mempool is read afresh.
+
+The per-record plaintext limit is 16 MiB. The page directory is capped at 60,000 entries per checkpoint. Storage limits and write conflicts disable persistence for the session while network synchronization remains available. See the [security model](SECURITY.md#browser-storage) for retention, erasure and privacy.
 
 ### UTXO details
 

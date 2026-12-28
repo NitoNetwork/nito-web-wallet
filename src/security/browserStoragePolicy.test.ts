@@ -17,7 +17,7 @@ function productionSourceFiles(path: string): string[] {
 }
 
 describe('browser storage policy', () => {
-  it('allows persistent browser storage only in the lock preference module', () => {
+  it('restricts browser storage to preferences and the sealed sync record store', () => {
     const filesUsingPersistentStorage = productionRoots
       .flatMap((root) => productionSourceFiles(resolve(projectRoot, root)))
       .filter((file) =>
@@ -29,6 +29,7 @@ describe('browser storage policy', () => {
 
     expect(filesUsingPersistentStorage).toEqual([
       'src/security/lockPreferenceStorage.ts',
+      'src/security/syncCacheStorage.ts',
     ]);
   });
 });

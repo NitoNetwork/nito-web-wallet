@@ -4,6 +4,8 @@ import type { ScanJob } from './orchard-scan.worker';
 import type { OrchardBatch, OrchardBatchResult } from '../network/orchardCompact';
 import { SCAN_MATCH_BYTES, SCAN_RECORD_BYTES, type NitoWasmCrypto } from './wasmAbi';
 import { MAX_ORCHARD_THREADS } from './orchardThreads';
+import type { LocalSyncCache } from './localSyncCache';
+import { NitoCryptoError } from './wasmAbi';
 
 function runLane(worker: Worker, job: ScanJob, signal: AbortSignal): Promise<Uint8Array> {
   const expected = job.actions.length / SCAN_RECORD_BYTES * SCAN_MATCH_BYTES;
@@ -62,13 +64,13 @@ export class OrchardScanPool {
 
   // Another scan may be requested after a header change while a batch is
   // decrypting. Keep commits in request order, just like the serial reader.
-  scan(reader: NitoWasmCrypto, module: WebAssembly.Module, batch: OrchardBatch, budget: number): Promise<OrchardBatchResult> {
-    const next = this.queue.then(() => this.run(reader, module, batch, budget));
+  scan(reader: NitoWasmCrypto, module: WebAssembly.Module, batch: OrchardBatch, budget: number, cache?: LocalSyncCache): Promise<OrchardBatchResult> {
+    const next = this.queue.then(() => this.run(reader, module, batch, budget, cache));
     this.queue = next.then(() => {}, () => {});
     return next;
   }
 
-  private async run(reader: NitoWasmCrypto, module: WebAssembly.Module, batch: OrchardBatch, budget: number) {
+  private async run(reader: NitoWasmCrypto, module: WebAssembly.Module, batch: OrchardBatch, budget: number, cache?: LocalSyncCache) {
     this.signal.throwIfAborted();
     clearTimeout(this.idle);
     const count = batch.actions.length / SCAN_RECORD_BYTES;
@@ -93,6 +95,16 @@ export class OrchardScanPool {
         }
       }
       this.signal.throwIfAborted();
+      if (batch.reset) cache?.resetReader();
+      else if (count && cache?.needsPages) {
+        matches ??= reader.trialDecrypt(batch.start, batch.actions);
+        try {
+          await cache.hydrate(reader, batch.actions, matches);
+        } catch {
+          throw new NitoCryptoError('CACHE_RESCAN', 'Cannot resume local scan.');
+        }
+        this.signal.throwIfAborted();
+      }
       return reader.scanBatch(batch, matches);
     } catch (error) {
       this.stop();

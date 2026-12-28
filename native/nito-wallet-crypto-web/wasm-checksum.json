@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "target": "wasm32-unknown-unknown/release/nito_wallet_crypto_web.wasm",
-  "sha256": "c46582d20dc4976644fb42e5fe398af6de5f6c02cc937c8f59af16af5b34d31c",
-  "proverSha256": "87953cb8fb95947435f3d46b9daad2ed200eabf67d5e5fe6d2a1fb86d1b85ad7"
+  "sha256": "3af039425abd4f9288c6bf8c1880ee77f116cf1da8ab6c9ea85ccdee26ab1cd4",
+  "proverSha256": "48f9f296d8be0cb6d79ea542eefd989b1d1a11d43782ad3702cb7a9435fbbdcd"
 }

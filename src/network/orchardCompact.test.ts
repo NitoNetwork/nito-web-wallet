@@ -70,6 +70,65 @@ function fixture(actionsPerBlock: number[] = [], beforeRange?: (start: number, s
       readOrchardSnapshot({ request }, signal, cursor, 'mainnet', worker, onProgress) };
 }
 
+function archivedPoint(height: number, total: number) {
+  return { height, tip: hash(header(height)), expectedRoot: root, total, result: empty,
+    origins: new Map(), includedTxids: new Set<string>() };
+}
+
+it('reuses a verified encrypted checkpoint only after checking the live index and header', async () => {
+  const f = fixture([1, 2]);
+  const point = archivedPoint(H + 1, 3);
+  const local = {
+    checkpoints: vi.fn(async () => [point]),
+    restore: vi.fn(async () => point),
+    saveOrchard: vi.fn(async () => {}),
+  };
+  const read = () => readOrchardSnapshot({ request: f.request }, new AbortController().signal, {},
+    'mainnet', f.worker, undefined, local);
+  expect(await read()).toBe(point);
+  expect(f.request.mock.calls.map(([method]) => method)).toEqual([
+    'blockchain.nito.private.v2.get_state', 'blockchain.block.header',
+  ]);
+  expect(f.worker).not.toHaveBeenCalled();
+  expect(f.ranges).toEqual([]);
+  f.setTip(H + 5);
+  expect(await read()).toMatchObject({ height: H + 5, total: 3 });
+  expect(f.ranges).toEqual([]);
+  expect(local.saveOrchard).toHaveBeenCalledWith(expect.objectContaining({ height: H + 5 }), true);
+});
+
+it('skips forked or invalid anchors and requests only the missing suffix of a surviving one', async () => {
+  const f = fixture([1, 2, 1, 1]);
+  const recent = archivedPoint(H + 2, 4);
+  const survivor = archivedPoint(H + 1, 3);
+  const local = {
+    checkpoints: async () => [{ ...archivedPoint(H + 3, 5), expectedRoot: txid }, recent, survivor],
+    restore: vi.fn(async () => survivor),
+    saveOrchard: vi.fn(async () => {}),
+  };
+  f.headers.set(H + 2, header(21));
+  const result = await readOrchardSnapshot({ request: f.request }, new AbortController().signal, {},
+    'mainnet', f.worker, undefined, local);
+  expect(local.restore.mock.calls).toEqual([[survivor.tip]]);
+  expect(f.ranges).toEqual([H + 2]);
+  expect(f.worker.mock.calls[0][0]).toMatchObject({ reset: false, start: 3 });
+  expect(result.total).toBe(5);
+  expect(local.saveOrchard).toHaveBeenCalledWith(result, true);
+});
+
+it('rescans from activation if the local frontier cannot be authenticated', async () => {
+  const f = fixture([1, 2, 1]);
+  const local = {
+    checkpoints: async () => [archivedPoint(H + 1, 3)],
+    restore: vi.fn(async () => undefined),
+    saveOrchard: vi.fn(async () => {}),
+  };
+  await readOrchardSnapshot({ request: f.request }, new AbortController().signal, {},
+    'mainnet', f.worker, undefined, local);
+  expect(f.ranges).toEqual([H]);
+  expect(f.worker.mock.calls[0][0]).toMatchObject({ reset: true, start: 0 });
+});
+
 // Simulate a v3 server with a small page budget, independently of v2 sizing.
 function packedFixture(edit?: (page: { last_header: string; blocks: { actions: string }[] }) => void) {
   const f = fixture([0, 300, 41, 0], undefined, Infinity, 301);

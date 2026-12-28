@@ -5,6 +5,8 @@ mod nullifiers;
 use nullifiers::NullifierSet;
 #[cfg(any(test, all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod binary;
+#[cfg(any(test, all(target_arch = "wasm32", not(target_os = "wasi"))))]
+mod checkpoint;
 mod witness_tree;
 use orchard::{
     Anchor, Note,
@@ -362,6 +364,15 @@ impl ScanTree {
                 return Err(invalid_scan());
             }
             let nf = action.nf;
+            // A restored index must hydrate both the spend and any receipt
+            // lookup before the ordered writer may mutate the tree.
+            if self.nullifiers.missing(&nf).is_some()
+                || owned
+                    .as_ref()
+                    .is_some_and(|note| self.nullifiers.missing(&note.nullifier).is_some())
+            {
+                return Err(invalid_scan());
+            }
             let leaf = Option::from(MerkleHashOrchard::from_bytes(&action.cmx))
                 .ok_or_else(invalid_scan)?;
             if !self.nullifiers.insert(nf) {

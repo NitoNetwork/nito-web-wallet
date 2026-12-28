@@ -238,6 +238,49 @@ class FakeElectrumClient implements WalletElectrumPort {
   }
 }
 
+describe('WalletNetworkController encrypted checkpoints', () => {
+  const tip = 'aa'.repeat(32);
+  const address = ADDRESSES[2]!.address;
+  const entry = { address, height: 100, txid: FUNDING_TXID };
+  const block = {
+    height: 123, tip, addresses: [{ address, status: FUNDING_TXID, history: [entry],
+      utxos: [{ ...entry, confirmations: 24, vout: 0, valueSats: 25_000 }] }],
+  };
+
+  it('still subscribes, avoids unchanged history reads and honors the next live notification', async () => {
+    const client = Object.assign(new FakeElectrumClient(), { tipHash: tip });
+    client.trackPending(address, 24);
+    const cache = { takeTransparent: async () => block, saveTransparent: vi.fn(async () => {}) };
+    const controller = new WalletNetworkController(() => client);
+    const state = await controller.start({ wallet: SESSION, cache });
+    expect(state.record?.snapshot.balanceSats).toBe(25_000);
+    expect(client.addressSubscriptionCalls).toBe(3);
+    expect([client.balanceCalls, client.historyCalls, client.utxoCalls]).toEqual([0, 0, 0]);
+    expect(cache.saveTransparent).not.toHaveBeenCalled();
+    client.trackPending(address, 0, REPLACEMENT_TXID, 35_000);
+    client.notifyAddress(address);
+    await controller.waitForIdle();
+    expect(controller.getState().record?.snapshot.unconfirmedSats).toBe(35_000);
+    expect([client.balanceCalls, client.historyCalls, client.utxoCalls]).toEqual([1, 1, 1]);
+    expect(cache.saveTransparent).toHaveBeenCalledWith({ height: 123, tip, addresses: [] });
+    controller.close();
+  });
+
+  it.each(['fork', 'changed status', 'corrupt output', 'pending row'])('refreshes a row after %s', async reason => {
+    const client = Object.assign(new FakeElectrumClient(), { tipHash: reason === 'fork' ? 'bb'.repeat(32) : tip });
+    client.trackPending(address, 24, reason === 'changed status' ? REPLACEMENT_TXID : FUNDING_TXID, 41_000);
+    const saved = structuredClone(block);
+    if (reason === 'pending row') saved.addresses[0].history[0].height = 0;
+    if (reason === 'corrupt output') saved.addresses[0].utxos[0].height = 101;
+    const cache = { takeTransparent: async () => saved, saveTransparent: vi.fn(async () => {}) };
+    const controller = new WalletNetworkController(() => client);
+    const state = await controller.start({ wallet: SESSION, cache });
+    expect(state.record?.snapshot.balanceSats).toBe(41_000);
+    expect([client.balanceCalls, client.historyCalls, client.utxoCalls]).toEqual([1, 1, 1]);
+    controller.close();
+  });
+});
+
 describe('WalletNetworkController stateless session', () => {
   it('requests the live high-priority fee for the next block', async () => {
     const client = new FakeElectrumClient();

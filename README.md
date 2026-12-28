@@ -73,7 +73,11 @@ npm run audit:production
 
 ## Security
 
-Wallet credentials, recovery phrases, BIP39 passphrases, private keys, and wallet data are not persisted by the application. Only the inactivity and background lock preferences are saved in the browser.
+On the first unlock, choose whether this browser profile may keep an encrypted sync cache. The choice applies to all wallets in the profile for 180 days. Each wallet and network has its own encryption key derived locally from the wallet secret. The wallet verifies the chain and live subscriptions before reusing confirmed data. You can continue without a cache, including on shared devices.
+
+Use **Settings → Encrypted local cache** to check the last saved blocks, rebuild this wallet on the current network, or disable and erase all Web Wallet caches in this profile. You can also erase them from **Privacy and local cache** on the access screen. Erasure leaves funds intact. The browser may discard local data at any time.
+
+The cache does not replace a backup. The app never saves the recovery phrase, BIP39 passphrase, email, password, spending keys or viewing keys in persistent storage. The browser keeps lock preferences and the cache choice separately. See [browser storage and privacy](docs/SECURITY.md#browser-storage) for data, retention and network exposure.
 
 Use a trusted device and keep recovery phrases and BIP39 passphrases backed up exactly, separately, and offline. Browser extensions, injected scripts, or a compromised device can expose wallet secrets. Read the [security model](docs/SECURITY.md) before using real funds, and follow the [security policy](SECURITY.md) to report vulnerabilities privately.
 

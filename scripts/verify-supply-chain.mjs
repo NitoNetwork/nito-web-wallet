@@ -39,11 +39,14 @@ const requiredSecureResolutions = new Map([
   ['node_modules/@vercel/og', '1.0.3'],
   ['node_modules/fast-uri', '3.1.9'],
   ['node_modules/fflate', '0.7.5'],
+  ['node_modules/rolldown', '1.2.19'],
   ['node_modules/satori', '0.33.5'],
+  ['node_modules/semver', '7.8.6'],
   ['node_modules/sharp', '0.35.5'],
   ['node_modules/source-map-js', '1.2.2'],
   ['node_modules/tinypool', '2.2.0'],
   ['node_modules/undici', '7.30.1'],
+  ['node_modules/vite', '8.3.7'],
 ]);
 for (const [path, version] of requiredSecureResolutions) {
   if (lock.packages?.[path]?.version !== version) {

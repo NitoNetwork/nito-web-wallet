@@ -4,6 +4,9 @@ import type {
   ElectrumUtxo,
 } from '../network/electrum';
 import { ElectrumSessionUnhealthyError } from '../network/electrum';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
+import type { ConfirmedAddress } from './syncCacheTypes';
 import type { DerivedAddress as WorkerDerivedAddress, SingleKeyAddress } from '../crypto/workerProtocol';
 import {
   DEFAULT_HD_GAP_LIMIT,
@@ -105,6 +108,7 @@ export type SingleKeyWalletAddress = PublicAddressMaterial & {
 export type WalletAddress = HdWalletAddress | SingleKeyWalletAddress;
 
 export type ScannedAddress = WalletAddress & {
+  historyStatus?: string;
   balance: ElectrumBalance;
   utxos: ElectrumUtxo[];
   history: ElectrumHistoryEntry[];
@@ -201,7 +205,7 @@ export type TransparentScanProgressListener = (progress: TransparentScanProgress
 
 type ElectrumScanOperation = 'balance' | 'history' | 'utxos';
 type NetworkTaskRunner = <T>(task: () => Promise<T>) => Promise<T>;
-type ConfirmAddressEmpty = (address: string) => Promise<boolean>;
+type ConfirmAddressEmpty = (address: string) => Promise<boolean | { row: ConfirmedAddress; height: number }>;
 type ScanControl = {
   failure: unknown;
   signal?: AbortSignal;
@@ -740,6 +744,30 @@ const hydrateLegacyUtxos = async (
   );
 };
 
+// Electrum commits to the server's block order, before display sorting.
+export function confirmedHistoryStatus(history: ElectrumHistoryEntry[]) {
+  if (!history.length || history.some(entry => entry.height <= 0 || entry.provisional)) return undefined;
+  const hash = sha256.create();
+  const encoder = new TextEncoder();
+  for (const { txid, height } of history) hash.update(encoder.encode(txid + ':' + height + ':'));
+  return bytesToHex(hash.digest());
+}
+
+function restoredAddress(derived: WalletAddress, row: ConfirmedAddress, height: number): ScannedAddress | undefined {
+  try {
+    if (row.address !== derived.address || !row.history.length || row.history.some(e => e.height <= 0 || e.height > height) ||
+        row.utxos.some(u => u.height <= 0 || u.height > height || (derived.scriptType === 'p2pkh' && !u.rawTx))) return;
+    validateAddressHistory(derived.address, row.history);
+    validateAddressUtxos(derived.address, row.utxos);
+    const txs = new Map(row.history.map(e => [e.txid, e.height]));
+    if (txs.size !== row.history.length || row.utxos.some(u => txs.get(u.txid) !== u.height)) return;
+    const utxos = row.utxos.map(u => ({ ...u, confirmations: height - u.height + 1 }));
+    const total = utxos.reduce((sum, u) => safeAdd(sum, u.valueSats, 'cached balance'), 0);
+    return { ...derived, used: true, historyStatus: row.status, utxos, history: row.history,
+      balance: { confirmedSats: total, unconfirmedSats: 0, totalSats: total } };
+  } catch { return undefined; }
+}
+
 const scanAddressUnchecked = async (
   derived: WalletAddress,
   electrum: ElectrumReader,
@@ -751,15 +779,23 @@ const scanAddressUnchecked = async (
   sequenceKey?: string,
   branch?: HdBranch,
 ): Promise<ScannedAddress> => {
-  // Only a successful initial subscription can confirm an address is empty.
-  // Always reconcile previously used addresses against full Electrum data.
+  // Only a successful initial subscription can confirm an address is empty
+  // or validate a fully confirmed row from the encrypted checkpoint.
   const confirmAddressEmpty = control.confirmAddressEmpty;
   // The grouped transport bounds whole requests itself. Limiting addresses
   // here would split each HD window into undersized subscriptions.
-  const newlyEmpty = confirmAddressEmpty && await (electrum.groupedSubscriptions
+  const subscription = confirmAddressEmpty && await (electrum.groupedSubscriptions
     ? confirmAddressEmpty(derived.address)
     : runNetworkTask(() => confirmAddressEmpty(derived.address)));
   control.check();
+  if (typeof subscription === 'object' && !previousAddress && includeHistory) {
+    const restored = restoredAddress(derived, subscription.row, subscription.height);
+    if (restored) {
+      progress?.complete(sequenceKey, branch);
+      return restored;
+    }
+  }
+  const newlyEmpty = subscription === true;
   const [history, serverBalance] = newlyEmpty && !previousAddress?.used
     ? [Array<ElectrumHistoryEntry>(), { confirmedSats: 0, unconfirmedSats: 0, totalSats: 0 }] as const
     : await Promise.all([
@@ -840,7 +876,7 @@ const scanAddressUnchecked = async (
     'authoritative',
   );
   progress?.complete(sequenceKey, branch);
-  return { ...derived, balance, utxos, history: retainedHistory, used };
+  return { ...derived, balance, utxos, history: retainedHistory, used, historyStatus: confirmedHistoryStatus(history) };
 };
 
 const scanAddress = async (

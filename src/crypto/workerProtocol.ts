@@ -1,4 +1,6 @@
 import type { NitoNetwork } from '../network/nitoNetworks';
+import type { CacheStatistics, OpenedCache, OrchardCheckpoint, SyncAccess, TransparentCheckpoint } from '../wallet/syncCacheTypes';
+import type { OrchardChainSnapshot } from '../network/orchardCompact';
 import type {
   TransparentScriptType,
   WalletSourceKind,
@@ -76,6 +78,12 @@ type OrchardPaymentInputs = {
 
 export type CryptoWorkerCommand =
   | { type: 'health' }
+  | ({ type: 'openSyncCache'; grant: string; network: NitoNetwork } & SyncAccess)
+  | ({ type: 'saveTransparentCheckpoint'; block: TransparentCheckpoint } & SyncAccess)
+  | ({ type: 'loadOrchardCheckpoint'; tip: string } & SyncAccess)
+  | ({ type: 'saveOrchardCheckpoint'; point: OrchardCheckpoint } & SyncAccess)
+  | ({ type: 'resetSyncCache' } & SyncAccess)
+  | ({ type: 'closeSyncCache' } & SyncAccess)
   | { type: 'openConsolidationProvers'; sessionId: string; group: string }
   | { type: 'closeConsolidationProvers'; sessionId: string; group: string }
   | { type: 'prepareNetworkSession'; sessionId: string; orchardEnabled: boolean }
@@ -163,6 +171,12 @@ export type CryptoWorkerResultByCommand = {
     batches: { positions: number[]; amountSats: string; feeSats: string; virtualSize: number; weight: number }[];
   };
   health: CryptoWorkerCapabilities;
+  openSyncCache: OpenedCache;
+  saveTransparentCheckpoint: CacheStatistics;
+  loadOrchardCheckpoint: { restored: OrchardChainSnapshot; stats: CacheStatistics };
+  saveOrchardCheckpoint: OpenedCache;
+  resetSyncCache: null;
+  closeSyncCache: null;
   openConsolidationProvers: boolean;
   closeConsolidationProvers: null;
   prepareNetworkSession: null;

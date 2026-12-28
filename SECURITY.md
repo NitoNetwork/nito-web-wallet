@@ -18,3 +18,12 @@ then keeps it only inside the active Worker's encrypted, ephemeral session
 vault together with the recovery phrase. It is never persisted in browser
 storage, URLs, logs, telemetry, or error reports, and it is destroyed when the
 secure session ends. Existing wallets use the standard empty BIP39 passphrase.
+
+## Encrypted sync cache
+
+The optional browser cache contains sensitive, encrypted transaction and scan
+data. A copied cache can enable offline guesses against a weak wallet secret.
+Never attach a cache, browser profile, personal transaction history or recovery
+material to an issue. Use synthetic wallets when reproducing a sync problem.
+The [security model](docs/SECURITY.md#browser-storage) covers the stored data,
+trust boundaries and erasure controls.

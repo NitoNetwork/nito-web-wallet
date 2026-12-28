@@ -24,7 +24,7 @@ struct DeriveOrchardAddressRequest {
     internal: bool,
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Zeroizing<[u8; 32]> {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut engine = HmacEngine::<sha256::Hash>::new(key);
     engine.input(message);
     Zeroizing::new(Hmac::from_engine(engine).to_byte_array())

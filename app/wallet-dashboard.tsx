@@ -44,6 +44,7 @@ import { LocalizedForm } from '@/components/localized-form';
 import { OrchardSend } from '@/components/orchard-send';
 import { OrchardConsolidationPanel } from '@/components/orchard-consolidation';
 import { OrchardThreadSettings } from '@/components/orchard-thread-settings';
+import { SyncCacheSettings, type CacheControls } from '@/components/sync-cache';
 import { RecoveryPhraseCopy } from '@/components/recovery-phrase-copy';
 import { WalletBalance } from '@/components/wallet-balance';
 import { WalletUtxoList } from '@/components/wallet-utxo-list';
@@ -140,7 +141,7 @@ const ACCOUNT_ZERO_EXTERNAL: Omit<HdAddressSequence, 'accountKey'> = {
   branch: 'external',
 };
 const DISCONNECTED_SESSION_LOCK_DELAY_MS = 15_000;
-type WalletDashboardProps = {
+type WalletDashboardProps = CacheControls & {
   chain: NitoNetwork;
   summary: WalletSessionSummary;
   orchard?: OrchardWallet;
@@ -336,6 +337,8 @@ function WalletSessionActions({
 }
 
 function NetworkWalletDashboard({
+  cache,
+  show: showCache,
   summary,
   orchard,
   prepareNetworkSession,
@@ -627,6 +630,7 @@ function NetworkWalletDashboard({
     void controller
       .start({
         wallet: summary,
+        cache,
         ...(summary.hd
           ? {
               deriveAddresses,
@@ -654,7 +658,7 @@ function NetworkWalletDashboard({
       if (addressManagerRef.current === addressManager)
         addressManagerRef.current = undefined;
     };
-  }, [chain, deriveAddresses, orchard, summary]);
+  }, [cache, chain, deriveAddresses, orchard, summary]);
 
   const snapshot = network?.record?.snapshot;
   const spendableUtxoCount =
@@ -2468,6 +2472,12 @@ function NetworkWalletDashboard({
 
           {activeView === 'settings' && showOrchard ? (
             <OrchardThreadSettings />
+          ) : null}
+          {activeView === 'settings' ? (
+            <SyncCacheSettings cache={cache} show={showCache}
+              busy={networkSwitchBusy || backupBusy || recoveryBusy || manualSyncInProgress ||
+                Boolean(revealedMnemonic || preparedSend || preparedConsolidation || orchardBalance?.retryablePayment ||
+                  wave?.batches.some(batch => batch.status === 'signed'))} />
           ) : null}
 
           {activeView === 'home' ? (

@@ -1,6 +1,8 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { ElectrumRpcError } from './electrum';
+import type { SyncCacheClient } from '../wallet/syncCacheClient';
+import type { OrchardAnchor } from '../wallet/syncCacheTypes';
 import { NITO_NETWORKS, orchardWalletActive, type NitoNetwork } from './nitoNetworks';
 
 export type OrchardCompactAction = {
@@ -147,7 +149,7 @@ export async function assertOrchardAnchor(
   if (blockHash !== tip) throw new OrchardAnchorChangedError();
 }
 
-async function readHeaderHash(client: OrchardElectrumPort, height: number, signal: AbortSignal) {
+export async function readHeaderHash(client: OrchardElectrumPort, height: number, signal: AbortSignal) {
   signal.throwIfAborted();
   const header = hex(
     await client.request<unknown>('blockchain.block.header', [height]),
@@ -339,23 +341,46 @@ export async function readOrchardSnapshot(
   network: NitoNetwork,
   scan: (batch: OrchardBatch) => Promise<OrchardBatchResult>,
   onProgress?: (percent: number) => void,
+  local?: Pick<SyncCacheClient, 'checkpoints' | 'restore' | 'saveOrchard'>,
 ): Promise<OrchardChainSnapshot> {
   const state = await readOrchardState(client, signal, network);
   signal.throwIfAborted();
   const { height, tip, expectedRoot, total } = state;
-  const old = cache.checkpoint;
+  let old = cache.checkpoint;
+  const sameTip = (point: OrchardAnchor) => point.height === height && point.tip === tip &&
+    point.expectedRoot === expectedRoot && point.total === total;
+  const isAncestor = async (point: OrchardAnchor) =>
+    point.height < height && point.total <= total &&
+      await readHeaderHash(client, point.height, signal) === point.tip;
+  let resume = old && await isAncestor(old) ? old : undefined;
+  // Authenticate the live network before importing anything into the reader.
+  // Prefer the newest surviving ancestor, including after a shallow reorg.
+  if (local && !resume && !(old?.result && sameTip(old))) {
+    for (const point of await local.checkpoints()) {
+      signal.throwIfAborted();
+      if (point.total === total && point.expectedRoot !== expectedRoot) continue;
+      if (!sameTip(point) && !await isAncestor(point)) continue;
+      cache.checkpoint = cache.complete = undefined;
+      old = undefined;
+      const restored = await local.restore(point.tip);
+      if (!restored) continue;
+      cache.checkpoint = cache.complete = restored;
+      old = restored;
+      if (point.height < height) resume = restored;
+      signal.throwIfAborted();
+      checkCurrentTip(client, height, tip);
+      break;
+    }
+  }
   // The reader can finish just as the connection drops. readOrchardState
   // has now rechecked the index and anchor on the current connection.
-  if (old?.result && old.height === height && old.tip === tip &&
-      old.expectedRoot === expectedRoot && old.total === total) {
+  if (old?.result && sameTip(old)) {
     if (cache.complete && old === cache.complete) return cache.complete;
     cache.complete = { ...old, result: old.result };
     cache.checkpoint = cache.complete;
     return cache.complete;
   }
 
-  const resume = old && old.height < height && old.total <= total &&
-    await readHeaderHash(client, old.height, signal) === old.tip ? old : undefined;
   // The tree is append-only. A verified ancestor with the same leaf count
   // and root requires no new actions. Never infer an empty initial history.
   if (resume && resume === cache.complete && resume.total === total && resume.expectedRoot === expectedRoot) {
@@ -364,6 +389,11 @@ export async function readOrchardSnapshot(
     checkCurrentTip(client, height, tip);
     cache.complete = { ...cache.complete, height, tip };
     cache.checkpoint = cache.complete;
+    if (local) {
+      await local.saveOrchard(cache.complete, true);
+      signal.throwIfAborted();
+      checkCurrentTip(client, height, tip);
+    }
     return cache.complete;
   }
   // Count work completed locally, never ranges merely fetched ahead. A full
@@ -463,8 +493,14 @@ export async function readOrchardSnapshot(
         checkCurrentTip(client, height, tip);
         cache.complete = { ...cache.checkpoint, result };
         cache.checkpoint = cache.complete;
+        if (local) {
+          await local.saveOrchard(cache.complete, true);
+          signal.throwIfAborted();
+          checkCurrentTip(client, height, tip);
+        }
         return cache.complete;
       }
+      if (local && pageCount) await local.saveOrchard(cache.checkpoint, false);
     }
   } finally {
     stop.abort();

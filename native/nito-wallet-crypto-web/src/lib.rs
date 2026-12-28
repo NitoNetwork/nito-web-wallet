@@ -50,6 +50,8 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(test)]
 use bitcoin::Amount;
 
+#[cfg(any(test, all(target_arch = "wasm32", not(target_os = "wasi"))))]
+mod cache_material;
 mod orchard_keys;
 mod orchard_scan;
 mod orchard_spend;

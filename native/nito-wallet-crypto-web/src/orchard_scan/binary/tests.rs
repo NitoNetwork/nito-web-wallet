@@ -175,6 +175,82 @@ fn parallel_and_serial_scans_agree_on_spends_indices_balances_and_paths() {
 }
 
 #[test]
+fn restored_frontier_keeps_witnesses_change_and_spends_across_subtrees() {
+    let keys = keys();
+    let mut actions = Vec::new();
+    let mut spends = Vec::new();
+    for i in 0..15u32 {
+        let nf = if i == 7 {
+            spends[0]
+        } else if i == 10 {
+            spends[3]
+        } else {
+            [i as u8 + 1; 32]
+        };
+        let (action, spend) = payment(
+            &keys,
+            i,
+            i as usize % 2,
+            nf,
+            if i == 6 { 0 } else { 51 + i as u64 },
+        );
+        actions.push(action);
+        spends.push(spend);
+    }
+    let final_state = read_snapshot(&keys, &hex::encode(root(&actions)), actions.clone()).unwrap();
+    for cut in [0, 1, 2, 5, 7, 8, 10, 11, 12, 14] {
+        let mut state = read_snapshot(
+            &keys,
+            &hex::encode(root(&actions[..cut])),
+            actions[..cut].to_vec(),
+        )
+        .unwrap();
+        let mut data = vec![0; 16384];
+        let len = state.checkpoint(0, &mut data).unwrap();
+        data.truncate(len);
+        let mut page = vec![0; 16384];
+        let used = state.checkpoint(2, &mut page).unwrap();
+        page.truncate(used);
+        if cut > 0 {
+            data.extend(&page[..34]);
+        }
+        let mut resumed = ScanTree::default();
+        for n in [0, 3, 10, 43, data.len() - 1] {
+            assert!(resumed.checkpoint(1, &mut data[..n]).is_none());
+        }
+        data[12] ^= 1;
+        assert!(resumed.checkpoint(1, &mut data).is_none());
+        data[12] ^= 1;
+        assert_eq!(resumed.checkpoint(1, &mut data), Some(1));
+        assert_eq!(resumed.summary(true).unwrap(), state.summary(true).unwrap());
+        assert_eq!(
+            json!(resumed.witnesses(None).unwrap()),
+            json!(state.witnesses(None).unwrap())
+        );
+        if cut > 0 {
+            assert!(resumed.append(&keys, vec![actions[cut].clone()]).is_err());
+            assert_eq!(resumed.checkpoint(4, &mut [1; 32]), Some(32));
+            assert_eq!(resumed.checkpoint(3, &mut page), Some(1));
+            assert!(resumed.checkpoint(3, &mut page).is_none());
+            assert_eq!(resumed.checkpoint(4, &mut [1; 32]), Some(0));
+            let mut duplicate = actions[0].clone();
+            duplicate.position = cut as u32;
+            assert!(resumed.append(&keys, vec![duplicate]).is_err());
+        }
+        resumed.append(&keys, actions[cut..].to_vec()).unwrap();
+        assert_eq!(
+            resumed.summary(true).unwrap(),
+            final_state.summary(true).unwrap()
+        );
+        assert_eq!(
+            json!(resumed.witnesses(None).unwrap()),
+            json!(final_state.witnesses(None).unwrap())
+        );
+        assert_eq!(resumed.tree.root(), final_state.tree.root());
+    }
+}
+
+#[test]
 fn rejects_truncated_records_invalid_flags_and_out_of_range_positions() {
     assert!(initialize(&[0; 191]).is_err());
     assert!(initialize(&[0xff; 192]).is_err());

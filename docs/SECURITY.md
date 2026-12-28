@@ -18,9 +18,15 @@ JavaScript strings are immutable, so a browser cannot guarantee immediate physic
 
 ## Browser storage
 
-The application does not persist recovery phrases, BIP39 passphrases, private keys, wallet credentials, snapshots, balances, UTXOs, transaction IDs, address allocations, or drafts in IndexedDB, local storage, session storage, cookies, or the Cache API.
+At the first unlock the wallet asks whether to keep encrypted checkpoints in this browser profile. Until enabled, synchronization runs in memory. The wallet remembers acceptance or refusal for 180 days in local storage, alongside the existing lock preferences. This choice applies to every wallet on this site in the same profile. A random public value identifies the storage permission and salts key derivation. It cannot decrypt a cache. HTTP responses continue to use `Cache-Control: no-store`.
 
-Only the inactivity and background lock preferences are stored in the browser. HTTP responses use `Cache-Control: no-store`.
+When enabled, IndexedDB holds encrypted confirmed transparent histories and unspent outputs, including public source transaction data needed for legacy inputs. For Orchard it holds chain checkpoints, a pruned tree, unspent notes, used indices, transaction origins and a paged index of public nullifiers. Record counts, opaque identifiers, sizes and changes may be observable to someone with access to the profile. The wallet never persists credentials, recovery phrases, BIP39 passphrases, spending or viewing keys, pending transactions, signing requests, proofs or drafts. No cache or decryption key is uploaded.
+
+The session worker derives a separate non-extractable AES-256-GCM key for each wallet, network, profile salt and format. No second password is needed. A weak wallet secret can be guessed offline by someone with a copy of the cache. Use a trusted device. Anyone with access to an unlocked session can see wallet activity. The cache cannot restore access to a wallet.
+
+Encrypted records survive lock and sign-out until cleared by you or the browser. The 180-day choice expiry prompts again and does not erase the records. Private browsing, operating system pressure or site-data clearing can remove them earlier. **Rebuild cache** discards the current wallet's checkpoints on this network and starts a fresh scan. **Disable and clear** clears all Web Wallet checkpoints and revokes access in this profile, including other wallets and networks. This is also available on the access screen. Removal cannot erase external copies or guarantee physical erasure on disk. Keep offline backups.
+
+The web host receives normal web requests. Electrum servers can observe network addresses, transparent script hashes, requested ranges and transaction broadcasts. They can infer activity from request timing. The wallet makes no promise that infrastructure operators discard connection logs. Orchard trial decryption and viewing keys stay on the device.
 
 ## Synchronization integrity
 
@@ -28,9 +34,11 @@ The dashboard is unavailable until the initial Electrum scan completes. HD disco
 
 Electrum read failures, inconsistent balance and UTXO data, reorganization signals, and disconnections prevent a stale snapshot from being used for spending. Address subscriptions update known addresses, and new block notifications refresh pending transactions and immature coinbase outputs. A normal block does not trigger a complete HD discovery scan.
 
-Orchard is available for HD wallets on Testnet. The Worker reconstructs the commitment root and decrypts notes from public compact blocks locally. The Electrum index supplies the compact history and chain data. When available, its mempool feed also supplies compact actions. The wallet identifies pending notes and spent nullifiers locally and keeps these results in session memory. A pending receipt becomes spendable after confirmation.
+On Testnet and after Mainnet activation, the Worker reconstructs the Orchard commitment root and decrypts notes locally. The Electrum index supplies compact history and chain data. The wallet checks the live tip and revalidates the saved block before resuming. It verifies the reconstructed root, scans the remaining blocks and refreshes the mempool independently. A pending receipt becomes spendable after confirmation. A corrupt cache or an invalidated anchor causes a retry from an earlier checkpoint or a full scan. An unavailable store allows an in-memory scan. These checks do not provide independent verification of a dishonest server's entire history.
 
-Bech32x receiving addresses and their QR codes stay hidden until the user confirms the notice. This confirmation is scoped to one visit to Testnet and resets when the wallet locks, closes, reloads, or switches networks.
+Transparent addresses are derived again. The wallet reuses a confirmed row only after a matching live subscription status and a successful check of the saved block. A mismatch or pending change requires fresh server data. Neither balance is made spendable solely from storage.
+
+Bech32x receiving addresses and their QR codes remain hidden until the user confirms the notice. This confirmation lasts for one visit and resets when the wallet locks, closes, reloads or switches networks.
 
 ## Transaction safety
 

@@ -1,11 +1,59 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  CACHE_CHOICE_STORAGE_KEY,
+  readCacheChoice,
+  rememberCacheChoice,
   LOCK_PREFERENCES_STORAGE_KEY,
   parseLockPreferences,
   readLockPreferences,
   writeLockPreferences,
 } from './lockPreferenceStorage';
+
+describe('sync preference', () => {
+  it('remembers an explicit choice without wallet identifiers and expires both choices', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(2000);
+    try {
+      for (const grant of [crypto.randomUUID(), '']) {
+        now.mockReturnValue(2000);
+        const setItem = vi.fn();
+        expect(rememberCacheChoice(grant, { setItem })).toBe(true);
+        const [name, text] = setItem.mock.calls[0];
+        expect(name).toBe(CACHE_CHOICE_STORAGE_KEY);
+        const until = 2000 + 180 * 24 * 60 * 60 * 1000;
+        expect(JSON.parse(text)).toEqual({ grant, until });
+        const getItem = () => text;
+        expect(readCacheChoice({ getItem })).toBe(grant);
+        now.mockReturnValue(until);
+        expect(readCacheChoice({ getItem })).toBeUndefined();
+      }
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('never infers permission from failed reads, malformed data or unexpected fields', () => {
+    const invalid = { grant: crypto.randomUUID(), until: Date.now() + 10_000 };
+    for (const raw of [
+      null,
+      '{}',
+      'invalid',
+      JSON.stringify({ ...invalid, address: 'unknown' }),
+      JSON.stringify({ ...invalid, until: Number.MAX_SAFE_INTEGER }),
+      JSON.stringify({ ...invalid, grant: true }),
+    ]) {
+      expect(readCacheChoice({ getItem: () => raw })).toBeUndefined();
+    }
+    const unavailable = () => {
+      throw new Error('Forbidden');
+    };
+    expect(readCacheChoice({ getItem: unavailable })).toBeUndefined();
+    expect(
+      rememberCacheChoice(crypto.randomUUID(), { setItem: unavailable }),
+    ).toBe(false);
+    expect(rememberCacheChoice('invalid', { setItem: vi.fn() })).toBe(false);
+  });
+});
 
 describe('lock preference storage', () => {
   it('accepts only the two validated lock settings', () => {

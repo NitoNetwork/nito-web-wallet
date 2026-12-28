@@ -3,6 +3,7 @@ import { OrchardMempoolView, type PendingOrchardNote } from '../network/orchardM
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { OrchardConsolidation, OrchardConsolidationRequired, type OrchardConsolidationReview } from './orchardConsolidation';
 import type { CryptoWorkerClient } from '../crypto/cryptoWorkerClient';
+import type { SyncCacheClient } from './syncCacheClient';
 import { decodeOrchardAddress, isOrchardRecipient } from '../crypto/orchardAddress';
 import type {
   CryptoWorkerCommand,
@@ -20,6 +21,7 @@ import {
   assertOrchardAnchor,
   OrchardAnchorChangedError,
   readOrchardSnapshot,
+  type OrchardBatch,
   type OrchardChainSnapshot,
   type OrchardScanCursor,
   type OrchardWitness,
@@ -227,6 +229,7 @@ export function createOrchardWallet(
   sessionId: string,
   network: NitoNetwork,
   createClient: () => OrchardClient = () => new NitoElectrumClient(undefined, { network }),
+  local?: SyncCacheClient,
 ): OrchardWallet {
   const lifetime = new AbortController();
   let activeChain = false;
@@ -252,8 +255,20 @@ export function createOrchardWallet(
       }
       if (reusable && completed === reusable && current.checkpoint === completed) return use(reusable);
       verified = undefined;
-      const snapshot = await readOrchardSnapshot(client, signal, current, network,
-        batch => worker.request({ type: 'scanOrchardBatch', sessionId, ...batch }), onProgress);
+      const scan = (batch: OrchardBatch) => worker.request({ type: 'scanOrchardBatch', sessionId, ...batch });
+      let snapshot: OrchardChainSnapshot;
+      try {
+        snapshot = local ? await readOrchardSnapshot(client, signal, current, network, scan, onProgress, local)
+          : await readOrchardSnapshot(client, signal, current, network, scan, onProgress);
+      }
+      catch (error) {
+        if (!local || !(error instanceof Error) || !('code' in error) || error.code !== 'CACHE_RESCAN') throw error;
+        // A missing encrypted page must never be treated as an empty set.
+        current.complete = current.checkpoint = undefined;
+        signal.throwIfAborted();
+        local.discardAnchors();
+        snapshot = await readOrchardSnapshot(client, signal, current, network, scan, onProgress, local);
+      }
       signal.throwIfAborted();
       if (token && token === client.verifiedTipToken && current === cursor &&
           snapshot.tip === client.tipHash && snapshot.height === client.blockHeight) {

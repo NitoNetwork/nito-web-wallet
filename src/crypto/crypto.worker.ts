@@ -11,6 +11,9 @@ import OrchardProverWorker from './orchard-prover.worker?worker';
 import type { OrchardProverJob } from './orchard-prover.worker';
 import { extraProofTimeMs } from './workerProtocol';
 import { OrchardScanPool } from './orchardScanPool';
+import { CacheVault } from './cacheVault';
+import { LocalSyncCache } from './localSyncCache';
+import type { SyncAccess } from '../wallet/syncCacheTypes';
 import { MAX_ORCHARD_THREADS, orchardThreadBudget, smallerPool } from './orchardThreads';
 import { encodeOrchardAddress } from './orchardAddress';
 import {
@@ -109,6 +112,7 @@ let scanPool: OrchardScanPool | undefined;
 let proverLifetime = new AbortController();
 let consolidationPool: { group: string; workers: Worker[]; controller: AbortController } | undefined;
 let activeSession: ActiveSession | undefined;
+let syncCache: { instance: string; storage?: LocalSyncCache } | undefined;
 
 const BIP39_VAULT_CONTEXT = 'nito-wallet-web:bip39-session:v2';
 const PRIVATE_KEY_VAULT_CONTEXT = 'nito-wallet-web:private-key-session:v1';
@@ -374,6 +378,7 @@ function clearOrchard() {
 }
 
 function clearSession(): void {
+  syncCache = undefined;
   clearOrchard();
   if (!activeSession) return;
   destroySecretVault(activeSession.secretVault);
@@ -549,11 +554,67 @@ function cryptoRandomId(): string {
   return crypto.randomUUID();
 }
 
+async function localMaterial(core: NitoWasmCrypto, session: ActiveSession) {
+  let payload = await decryptSecretVault(session.secretVault);
+  try {
+    if (session.source === 'single-private-key') return core.cacheMaterial(payload);
+    const secret = session.source === 'bip39-hd' ? decodeBip39SessionSecret(payload)
+      : { version: 1 as const, mnemonic: payload, bip39Passphrase: '' };
+    try { return core.cacheMaterial({ mnemonic: secret.mnemonic, bip39Passphrase: secret.bip39Passphrase }); }
+    finally { wipeBip39SessionSecret(secret); }
+  } finally { payload = ''; }
+}
+
+function currentCache(access: SyncAccess) {
+  assertSession(access.sessionId);
+  if (!syncCache?.storage || access.instance !== syncCache.instance)
+    throw new NitoCryptoError('CACHE_UNAVAILABLE', 'No active sync cache.');
+  return syncCache.storage;
+}
+
 async function execute(command: CryptoWorkerCommand, onProgress?: (percent: number) => void, limit?: number): Promise<unknown> {
   const crypto = await loadCrypto();
   switch (command.type) {
     case 'health':
       return CAPABILITIES;
+    case 'openSyncCache': {
+      const session = assertSession(command.sessionId);
+      const pending: NonNullable<typeof syncCache> = { instance: command.instance };
+      syncCache = pending;
+      const vault = await CacheVault.create(await localMaterial(crypto, session), command.network, command.grant);
+      const storage = new LocalSyncCache(vault, command.network);
+      const opened = await storage.load();
+      assertSession(command.sessionId);
+      if (syncCache !== pending) throw new Error('Cache session replaced.');
+      pending.storage = storage;
+      return opened;
+    }
+    case 'saveTransparentCheckpoint':
+      return currentCache(command).saveTransparent(command.block);
+    case 'saveOrchardCheckpoint': {
+      const reader = await getReader(assertSession(command.sessionId));
+      return currentCache(command).saveOrchard(reader, command.point);
+    }
+    case 'loadOrchardCheckpoint': {
+      const reader = await getReader(assertSession(command.sessionId));
+      return currentCache(command).restore(reader, command.tip);
+    }
+    case 'resetSyncCache': {
+      const storage = currentCache(command);
+      await storage.reset();
+      if (syncCache?.storage === storage) syncCache = undefined;
+      return null;
+    }
+    case 'closeSyncCache': {
+      assertSession(command.sessionId);
+      if (syncCache?.instance === command.instance) {
+        // Keep a revoked reader's cold-page guard until its next full scan.
+        // No cache key or directory survives the revocation.
+        syncCache.storage?.close();
+        if (!syncCache.storage?.needsPages) syncCache = undefined;
+      }
+      return null;
+    }
     case 'createMnemonic': {
       const generated = crypto.invoke<{ mnemonic: string }>(
         'generateMnemonic',
@@ -676,7 +737,7 @@ async function execute(command: CryptoWorkerCommand, onProgress?: (percent: numb
       if (!scanModule) throw new Error('Missing reader module.');
       scanPool ??= new OrchardScanPool(lifetime);
       const budget = activeDefaultProofs || consolidationPool ? 1 : orchardThreadBudget(limit);
-      return scanPool.scan(reader, scanModule, command, budget);
+      return scanPool.scan(reader, scanModule, command, budget, syncCache?.storage);
     }
     case 'getOrchardWitnesses': {
       const reader = await getReader(assertSession(command.sessionId));

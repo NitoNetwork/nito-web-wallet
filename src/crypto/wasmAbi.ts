@@ -15,6 +15,8 @@ type WasmCryptoExports = WebAssembly.Exports & {
   nito_wallet_crypto_invoke(operation: number, request: number): number;
   nito_orchard_lane?(op: number, start: number, pointer: number, length: number): number;
   nito_orchard_scan?(pointer: number, length: number): number;
+  nito_cache_material?(single: number, pointer: number, length: number): number;
+  nito_orchard_checkpoint?(operation: number, pointer: number, length: number): number;
 };
 
 type CryptoEnvelope<T> =
@@ -99,6 +101,68 @@ export class NitoWasmCrypto {
       new Uint8Array(this.exports.memory.buffer, pointer, size).fill(0);
       this.exports.nito_wallet_crypto_free_bytes(pointer, size);
     }
+  }
+
+  // Only called inside the session worker. Never return KDF inputs through
+  // the JSON wallet protocol, which is also used by the application thread.
+  cacheMaterial(secret: string | { mnemonic: string; bip39Passphrase: string }) {
+    const single = typeof secret === 'string';
+    const bytes = new TextEncoder().encode(single ? secret : JSON.stringify(secret));
+    try {
+      return this.withBuffer(bytes.length, (pointer, buffer) => {
+        buffer.set(bytes);
+        if (this.exports.nito_cache_material?.(Number(single), pointer, bytes.length) !== 1)
+          throw new Error('Invalid sync material.');
+        return new Uint8Array(this.exports.memory.buffer, pointer, 32).slice();
+      });
+    } finally { bytes.fill(0); }
+  }
+
+  private checkpoint(op: number, size: number, input?: Uint8Array) {
+    return this.withBuffer(size, (pointer, buffer) => {
+      if (input) buffer.set(input);
+      const length = this.exports.nito_orchard_checkpoint?.(op, pointer, size);
+      if (length === undefined || length < 0 || length > size) throw new Error('Invalid reader checkpoint.');
+      return new Uint8Array(this.exports.memory.buffer, pointer, length).slice();
+    });
+  }
+
+  saveFrontier() {
+    for (let size = 65_536; size <= MAX_WASM_STRING_BYTES; size *= 2) {
+      const saved = this.checkpoint(0, size);
+      if (saved.length) return saved;
+    }
+    throw new Error('Reader checkpoint exceeds local limits.');
+  }
+
+  restoreFrontier(data: Uint8Array) {
+    if (this.checkpoint(1, data.length, data).length !== 1) throw new Error('Invalid reader frontier.');
+  }
+
+  takeChangedPages() { return this.checkpoint(2, 256 * 1024); }
+
+  installPage(page: Uint8Array) {
+    if (this.checkpoint(3, page.length, page).length !== 1) throw new Error('Invalid reader page.');
+  }
+
+  missingPages(actions: Uint8Array, matches: Uint8Array) {
+    const count = actions.length / SCAN_RECORD_BYTES;
+    if (!Number.isInteger(count) || count > 512 || matches.length !== count * SCAN_MATCH_BYTES)
+      throw new Error('Invalid reader inputs.');
+    const keys = new Uint8Array(count * 64);
+    try {
+      let n = 0;
+      for (let i = 0; i < count; i++) {
+        const a = i * SCAN_RECORD_BYTES, m = i * SCAN_MATCH_BYTES;
+        keys.set(actions.subarray(a, a + 32), n);
+        n += 32;
+        if (matches[m + 4]) {
+          keys.set(matches.subarray(m + 13, m + 45), n);
+          n += 32;
+        }
+      }
+      return n ? this.checkpoint(4, n, keys.subarray(0, n)) : new Uint8Array();
+    } finally { keys.fill(0); }
   }
 
   private runLane(op: number, start: number, pointer: number, size: number) {

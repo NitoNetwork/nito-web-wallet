@@ -54,12 +54,13 @@ const derivePasswordKey = async (
   }
 };
 
-const encryptSecret = async (
-  secret: string,
+export type SealedBytes = Pick<SecretVault, 'iv' | 'ciphertext'>;
+
+export const sealBytes = async (
+  plaintext: Uint8Array,
   key: CryptoKey,
   context: string,
-): Promise<SecretVault> => {
-  const plaintext = encoder.encode(secret);
+): Promise<SealedBytes> => {
   const additionalData = encoder.encode(context);
   const iv = createIv();
   try {
@@ -75,16 +76,20 @@ const encryptSecret = async (
     return {
       ciphertext: new Uint8Array(ciphertext),
       iv,
-      key,
-      context,
     };
   } catch (caught) {
     iv.fill(0);
     throw caught;
   } finally {
-    plaintext.fill(0);
     additionalData.fill(0);
   }
+};
+
+const encryptSecret = async (secret: string, key: CryptoKey, context: string): Promise<SecretVault> => {
+  const plaintext = encoder.encode(secret);
+  try {
+    return { ...await sealBytes(plaintext, key, context), key, context };
+  } finally { plaintext.fill(0); }
 };
 
 export const createRandomSecretVault = async (
@@ -109,12 +114,12 @@ export const createPasswordSecretVault = async (
   return encryptSecret(secret, key, context);
 };
 
-export const decryptSecretVault = async (
-  vault: SecretVault,
-  key: CryptoKey = vault.key,
-): Promise<string> => {
-  const additionalData = encoder.encode(vault.context);
-  let plaintext: Uint8Array | undefined;
+export const openBytes = async (
+  vault: SealedBytes,
+  key: CryptoKey,
+  context: string,
+): Promise<Uint8Array<ArrayBuffer>> => {
+  const additionalData = encoder.encode(context);
   try {
     const decrypted = await crypto.subtle.decrypt(
       {
@@ -125,12 +130,19 @@ export const decryptSecretVault = async (
       key,
       asBufferSource(vault.ciphertext),
     );
-    plaintext = new Uint8Array(decrypted);
-    return decoder.decode(plaintext);
+    return new Uint8Array(decrypted);
   } finally {
     additionalData.fill(0);
-    plaintext?.fill(0);
   }
+};
+
+export const decryptSecretVault = async (
+  vault: SecretVault,
+  key: CryptoKey = vault.key,
+): Promise<string> => {
+  const plaintext = await openBytes(vault, key, vault.context);
+  try { return decoder.decode(plaintext); }
+  finally { plaintext.fill(0); }
 };
 
 export const decryptPasswordSecretVault = async (

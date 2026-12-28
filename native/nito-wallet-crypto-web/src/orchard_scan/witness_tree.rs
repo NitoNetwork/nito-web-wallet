@@ -166,6 +166,90 @@ impl WitnessTree {
     }
 }
 
+#[cfg(any(test, all(target_arch = "wasm32", not(target_os = "wasi"))))]
+impl WitnessTree {
+    // Positions of unspent notes determine the shape of the entire pruned
+    // frontier. Persist only the hashes of subtrees with no retained leaf.
+    pub(super) fn write(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        fn save(node: &Node, out: &mut impl std::io::Write) -> std::io::Result<()> {
+            match &node.retention {
+                Retention::HashOnly => out.write_all(&node.hash.to_bytes()),
+                Retention::Note => Ok(()),
+                Retention::Branch(children) => {
+                    save(&children[0], out)?;
+                    save(&children[1], out)
+                }
+            }
+        }
+        if let Some(tip) = self.frontier.value() {
+            save(tip.leaf(), out)?;
+            for sibling in tip.ommers() {
+                save(sibling, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(
+        size: u64,
+        leaves: &std::collections::BTreeMap<u32, MerkleHashOrchard>,
+        data: &mut &[u8],
+    ) -> Option<Self> {
+        fn load(
+            leaves: &std::collections::BTreeMap<u32, MerkleHashOrchard>,
+            start: u64,
+            height: u8,
+            data: &mut &[u8],
+        ) -> Option<Node> {
+            let end = start + (1u64 << height);
+            if leaves
+                .range(start as u32..=(end - 1) as u32)
+                .next()
+                .is_none()
+            {
+                let (bytes, rest) = data.split_first_chunk::<32>()?;
+                *data = rest;
+                let hash = Option::from(MerkleHashOrchard::from_bytes(bytes))?;
+                return Some(Node::hash_only(hash));
+            }
+            if height == 0 {
+                return Some(Node {
+                    hash: *leaves.get(&(start as u32))?,
+                    retention: Retention::Note,
+                });
+            }
+            let left = load(leaves, start, height - 1, data)?;
+            let right = load(leaves, start + (1u64 << (height - 1)), height - 1, data)?;
+            Some(Node::combine((height - 1).into(), &left, &right))
+        }
+        if size > 1u64 << DEPTH
+            || leaves
+                .last_key_value()
+                .is_some_and(|(p, _)| u64::from(*p) >= size)
+        {
+            return None;
+        }
+        if size == 0 {
+            return Some(Self::default());
+        }
+        let last = size - 1;
+        let leaf = load(leaves, last, 0, data)?;
+        let mut ommers = Vec::new();
+        let mut start = last;
+        for height in 0..DEPTH {
+            if last & (1u64 << height) != 0 {
+                start -= 1u64 << height;
+                ommers.push(load(leaves, start, height, data)?);
+            }
+        }
+        let frontier = Frontier::from_parts(Position::from(last), leaf, ommers).ok()?;
+        Some(Self {
+            frontier,
+            padded_root: OnceCell::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

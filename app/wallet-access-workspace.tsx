@@ -30,6 +30,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { InfoTip } from '@/components/info-tip';
 import { LocalizedForm } from '@/components/localized-form';
 import { RecoveryPhraseCopy } from '@/components/recovery-phrase-copy';
+import { CacheInformation, useWalletCache } from '@/components/sync-cache';
 import {
   bip39PassphrasesMatch,
   normalizeBip39Passphrase,
@@ -200,14 +201,16 @@ export function WalletAccessWorkspace({
   const [diceCount, setDiceCount] = useState(0);
   const [diceSession] = useState(() => new PhysicalDiceEntropySession());
   const [cryptoWorker] = useState(() => new CryptoWorkerClient());
+  const { cache, show: showCache, waiting: waitingForCache, dialog: cacheDialog, revision: cacheRevision } =
+    useWalletCache(cryptoWorker, activeWallet?.sessionId, chain);
   const prepareNetworkSession = useCallback((sessionId: string, orchardEnabled: boolean) =>
     cryptoWorker.request({ type: 'prepareNetworkSession', sessionId, orchardEnabled }), [cryptoWorker]);
   const orchardSessionId = activeWallet?.hd ? activeWallet.sessionId : undefined;
   const orchard = useMemo(
     () => orchardSessionId
-      ? createOrchardWallet(cryptoWorker, orchardSessionId, chain)
+      ? createOrchardWallet(cryptoWorker, orchardSessionId, chain, undefined, cache)
       : undefined,
-    [cryptoWorker, orchardSessionId, chain],
+    [cryptoWorker, orchardSessionId, chain, cache],
   );
   const sessionRef = useRef<WalletSessionSummary | undefined>(undefined);
   const creationFormRef = useRef<HTMLFormElement>(null);
@@ -633,10 +636,15 @@ export function WalletAccessWorkspace({
     return <section className={DASHBOARD_STAGE_CLASS}>{preparing}</section>;
   }
   if (activeWallet && sessionActive) {
+    if (waitingForCache) return <section className={DASHBOARD_STAGE_CLASS}>{cacheDialog}</section>;
     return (
       <section className={DASHBOARD_STAGE_CLASS}>
+        {cacheDialog}
         <Suspense fallback={preparing}>
           <WalletDashboard
+              key={cacheRevision}
+              cache={cache}
+              show={showCache}
               chain={chain}
               summary={activeWallet}
               orchard={orchard}
@@ -1214,10 +1222,12 @@ export function WalletAccessWorkspace({
         </div>
       </Card>
 
-      <p className="mt-6 flex items-center justify-center gap-2 text-center text-[11px] font-medium leading-5 text-slate-500">
+      <p className="mt-6 flex items-center justify-center gap-2 text-center text-xs font-medium leading-5 text-slate-300">
         <ShieldCheck className="size-3.5 shrink-0" aria-hidden="true" />
         {t('access.noSecret')}
       </p>
+      <CacheInformation show={showCache} />
+      {cacheDialog}
     </section>
   );
 }

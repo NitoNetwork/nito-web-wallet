@@ -4,6 +4,9 @@ import type {
 } from '../network/electrum';
 import { NitoElectrumClient as DefaultNitoElectrumClient } from '../network/electrum';
 import type { NitoNetwork } from '../network/nitoNetworks';
+import { readHeaderHash } from '../network/orchardCompact';
+import type { SyncCacheClient } from '../wallet/syncCacheClient';
+import type { ConfirmedAddress } from '../wallet/syncCacheTypes';
 import type {
   SingleKeyAddress,
   WalletSessionSummary,
@@ -40,6 +43,8 @@ const BROADCAST_RECONCILIATION_MAX_RETRIES = 7;
 const BROADCAST_RECONCILIATION_RETRY_MS = 250;
 
 export type WalletElectrumPort = ElectrumReader & {
+  readonly tipHash?: string;
+  request?: NitoElectrumClient['request'];
   connected: boolean;
   blockHeight: number;
   readonly currentServerUrl: string;
@@ -60,6 +65,7 @@ export type WalletElectrumPort = ElectrumReader & {
 };
 
 export type WalletNetworkSession = Readonly<{
+  cache?: Pick<SyncCacheClient, 'takeTransparent' | 'saveTransparent'>;
   wallet: WalletSessionSummary;
   deriveAddresses?: HdAddressDeriver;
   getIssuedAddresses?: () => Promise<readonly HdScanRequirement[]>;
@@ -539,6 +545,7 @@ export class WalletNetworkController {
     }
 
     try {
+      const saved = !this.state.record ? session.cache?.takeTransparent() : undefined;
       await client.connect();
       if (generation !== this.generation)
         throw new TransparentScanAbortedError();
@@ -552,8 +559,27 @@ export class WalletNetworkController {
       }
       const onProgress = silent ? undefined : (progress: TransparentScanProgress) =>
         this.reportScanProgress(generation, progress);
-      const confirmAddressEmpty = (address: string) =>
+      const watch = (address: string) =>
         this.subscribeNewAddress(address, generation, abortController.signal);
+      const block = await saved;
+      const { tipHash, blockHeight } = client;
+      const rows = new Map<string, ConfirmedAddress>();
+      if (block && tipHash && block.addresses.length && block.height <= blockHeight) {
+        const ancestor = block.height === blockHeight ? tipHash : client.request
+          ? await readHeaderHash({ request: client.request.bind(client) }, block.height, abortController.signal).catch(() => undefined)
+          : undefined;
+        if (ancestor === block.tip) {
+          for (const row of block.addresses) if (row && typeof row.address === 'string') rows.set(row.address, row);
+        }
+      }
+      const confirmAddressEmpty = async (address: string) => {
+        const empty = await watch(address);
+        const row = rows.get(address);
+        const actual = this.addressWatches.get(address);
+        if (!empty && row && actual?.status && !actual.renew && actual.status === row.status &&
+            tipHash === client.tipHash && client.blockHeight === blockHeight) return { row, height: blockHeight };
+        return empty;
+      };
       let snapshot: TransparentWalletSnapshot;
       const previousRecord = this.state.record;
       const previousSnapshot = previousRecord?.snapshot;
@@ -635,7 +661,7 @@ export class WalletNetworkController {
       if (pendingBroadcast) this.clearBroadcastReconciliation();
       const record = freshRecord(client, snapshot);
       if (!targeted) {
-        await this.watchRetainedAddresses(snapshot, confirmAddressEmpty);
+        await this.watchRetainedAddresses(snapshot, watch);
       }
       if (generation !== this.generation || abortController.signal.aborted || !client.connected)
         throw new TransparentScanAbortedError();
@@ -645,6 +671,27 @@ export class WalletNetworkController {
         serverUrl: client.currentServerUrl,
         blockHeight: client.blockHeight,
       });
+      if (session.cache && tipHash && client.tipHash === tipHash && blockHeight === client.blockHeight &&
+          generation === this.generation && !this.pendingReorg) {
+        const addresses: ConfirmedAddress[] = [];
+        for (const a of snapshot.usedAddresses) {
+          const current = this.addressWatches.get(a.address);
+          if (!a.historyStatus || current?.status !== a.historyStatus || current.renew ||
+              a.balance.unconfirmedSats !== 0 || !a.history.length ||
+              a.history.some(h => h.provisional || h.height <= 0 || h.height > blockHeight) ||
+              a.utxos.some(u => u.confirmations <= 0 || u.height <= 0 || u.height > blockHeight)) continue;
+          addresses.push({ address: a.address, status: a.historyStatus,
+            history: a.history.map(({ txid, height, address }) => ({ txid, height, address })),
+            utxos: a.utxos.map(({ txid, vout, address, valueSats, height, confirmations, blockTime, isCoinbase, rawTx }) => ({
+              txid, vout, address, valueSats, height, confirmations, blockTime, isCoinbase,
+              ...(a.scriptType === 'p2pkh' && rawTx ? { rawTx } : {}),
+            })),
+          });
+        }
+        const unchanged = block?.tip === tipHash && block.height === blockHeight &&
+          rows.size === addresses.length && addresses.every(a => rows.get(a.address)?.status === a.status);
+        if (!unchanged) await session.cache.saveTransparent({ height: blockHeight, tip: tipHash, addresses });
+      }
     } catch (caught) {
       if (
         this.pendingBroadcast &&

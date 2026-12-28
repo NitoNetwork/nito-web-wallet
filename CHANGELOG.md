@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.20.0 — 2026-12-28
+
+- Offer encrypted local synchronization at first unlock, with no additional password. Settings shows the saved blocks, encrypted size and last update. Rebuild the current wallet or erase all caches in this browser profile.
+- Resume Orchard from verified checkpoints, share unchanged nullifier pages, and fall back to a safe rescan after a reorganization or corrupt data. Keep viewing keys on the device.
+- Reuse confirmed transparent histories and outputs after checking the chain and fresh Electrum subscriptions. Recheck pending transactions on each session.
+- Explain storage, retention and network privacy in all nine interface languages, including access to the erasure controls when signed out.
+- Update Vite, Rolldown and semver to their patched releases and check their exact versions during dependency verification.
+
 ## 1.19.1 — 2026-12-13
 
 - Clarify in all nine languages that the advanced address search in Settings covers transparent addresses. Orchard notes are detected automatically.
